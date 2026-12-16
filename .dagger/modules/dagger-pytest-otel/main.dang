@@ -11,11 +11,26 @@ type DaggerPytestOtel {
   let loadEntryPoint: String! = `from importlib.metadata import entry_points; eps = entry_points(group="pytest11", name="dagger_pytest_otel"); eps or exit("no dagger_pytest_otel pytest11 entry point"); [ep.load() for ep in eps]`
 
   """
-  Run the plugin's tests on the oldest and the newest Python it supports.
+  Test the minimum and latest stable OpenTelemetry on both supported Python extremes.
   """
   test(ws: Workspace!): Void @check {
-    pytest(version: "3.10", tracing: false, nesting: false).project(ws, path).test(ws)
-    pytest(version: "3.14", tracing: false, nesting: false).project(ws, path).test(ws)
+    let run = ["uv", "run", "--isolated", "--no-project", "--with-editable", "."]
+    let minimum = [
+      "--with", "opentelemetry-api==1.39.1",
+      "--with", "opentelemetry-sdk==1.39.1",
+      "--with", "opentelemetry-exporter-otlp-proto-http==1.39.0",
+    ]
+    let latest = [
+      "--with", "opentelemetry-api>=1.46.0",
+      "--with", "opentelemetry-sdk>=1.46.0",
+      "--with", "opentelemetry-exporter-otlp-proto-http>=1.46.0",
+    ]
+    let suite = ["python", "-m", "pytest", "-v"]
+    ["3.10", "3.14"].map { version =>
+      let project = pyproject(markers: ["pyproject.toml"], version: version).at(path).container(ws)
+      project.withExec(run + minimum + suite).sync
+      project.withExec(run + latest + suite).sync
+    }
     null
   }
 

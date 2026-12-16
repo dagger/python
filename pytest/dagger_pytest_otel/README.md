@@ -20,6 +20,10 @@ This plugin automatically instruments pytest tests with OpenTelemetry spans, ena
 pip install dagger-pytest-otel
 ```
 
+The plugin supports both the stable logs API introduced in OpenTelemetry 1.46
+and the earlier API. We test against the latest stable release and the minimum
+versions (API and SDK 1.39.1, OTLP HTTP exporter 1.39.0) on Python 3.10 and 3.14.
+
 ## Usage
 
 Once installed, the plugin is automatically enabled. No code changes are required in your tests.

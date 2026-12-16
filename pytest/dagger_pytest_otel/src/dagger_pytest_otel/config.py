@@ -7,12 +7,18 @@ import threading
 from typing import Optional
 
 from opentelemetry import context, propagate, trace
-from opentelemetry._logs import set_logger_provider
-from opentelemetry.sdk import _logs as sdklogs
 from opentelemetry.sdk import trace as sdktrace
-from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.resources import SERVICE_NAME, OTELResourceDetector, Resource
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
+
+try:
+    from opentelemetry.logs import Logger, get_logger_provider, set_logger_provider
+    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
+except ModuleNotFoundError:
+    from opentelemetry._logs import Logger, get_logger_provider, set_logger_provider
+    from opentelemetry.sdk._logs import LoggerProvider
+    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -104,9 +110,14 @@ def _get_otlp_log_exporter():
     protocol = _protocol(endpoint, "LOGS")
     if protocol == "grpc":
         try:
-            from opentelemetry.exporter.otlp.proto.grpc._log_exporter import (
-                OTLPLogExporter as GrpcLogExporter,
-            )
+            try:
+                from opentelemetry.exporter.otlp.proto.grpc.log_exporter import (
+                    OTLPLogExporter as GrpcLogExporter,
+                )
+            except ModuleNotFoundError:
+                from opentelemetry.exporter.otlp.proto.grpc._log_exporter import (
+                    OTLPLogExporter as GrpcLogExporter,
+                )
         except ImportError:
             logger.warning(_GRPC_MISSING, "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "Logs")
             return None
@@ -114,7 +125,10 @@ def _get_otlp_log_exporter():
 
     if protocol != "http/protobuf":
         logger.warning(_UNSUPPORTED, protocol)
-    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+    try:
+        from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
+    except ModuleNotFoundError:
+        from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
 
     return OTLPLogExporter()
 
@@ -131,7 +145,7 @@ class TelemetryConfig:
     _instance: Optional["TelemetryConfig"] = None
     _is_configured: bool = False
     _tracer_provider: Optional[sdktrace.TracerProvider] = None
-    _logger_provider: Optional[sdklogs.LoggerProvider] = None
+    _logger_provider: Optional[LoggerProvider] = None
     _lock: threading.Lock = threading.Lock()
 
     def __new__(cls) -> "TelemetryConfig":
@@ -225,7 +239,7 @@ class TelemetryConfig:
 
     def _init_logger(self) -> None:
         """Initialize the logger provider with OTLP exporter."""
-        self._logger_provider = sdklogs.LoggerProvider(resource=_resource())
+        self._logger_provider = LoggerProvider(resource=_resource())
 
         exporter = _get_otlp_log_exporter()
         if exporter:
@@ -240,12 +254,12 @@ class TelemetryConfig:
         self.configure()
         return trace.get_tracer("io.dagger.pytest", __import__("dagger_pytest_otel").__version__)
 
-    def get_logger(self) -> sdklogs.Logger:
+    def get_logger(self) -> Logger:
         """Get a logger for pytest instrumentation."""
         self.configure()
         if self._logger_provider:
             return self._logger_provider.get_logger("io.dagger.pytest")
-        return sdklogs.get_logger_provider().get_logger("io.dagger.pytest")
+        return get_logger_provider().get_logger("io.dagger.pytest")
 
     def shutdown(self) -> None:
         """Flush and shutdown providers.
@@ -295,7 +309,7 @@ def get_tracer() -> trace.Tracer:
     return _config.get_tracer()
 
 
-def get_logger() -> sdklogs.Logger:
+def get_logger() -> Logger:
     """Get a logger for pytest instrumentation."""
     return _config.get_logger()
 
