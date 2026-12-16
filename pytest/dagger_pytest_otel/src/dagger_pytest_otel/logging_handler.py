@@ -14,14 +14,12 @@ import time
 from typing import Optional
 
 from opentelemetry import context, trace
-from opentelemetry._logs import SeverityNumber
 from opentelemetry.trace import Span
 
-# LogRecord location changed between OpenTelemetry versions
 try:
-    from opentelemetry.sdk._logs import LogRecord
-except ImportError:
-    from opentelemetry.sdk._logs._internal import LogRecord
+    from opentelemetry.logs import Logger, LogRecord, SeverityNumber
+except ModuleNotFoundError:
+    from opentelemetry._logs import Logger, LogRecord, SeverityNumber
 
 from dagger_pytest_otel.config import get_logger
 
@@ -65,7 +63,7 @@ class OtelLogHandler(logging.Handler):
 
     def __init__(self, level: int = logging.NOTSET) -> None:
         super().__init__(level)
-        self._otel_logger: Optional[object] = None
+        self._otel_logger: Optional[Logger] = None
 
     def emit(self, record: logging.LogRecord) -> None:
         """Emit a log record to OpenTelemetry."""

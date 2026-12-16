@@ -20,9 +20,7 @@ class TestPytestConfigure:
 
         assert not plugin._enabled
 
-    def test_configure_initializes_telemetry(
-        self, reset_telemetry, mock_otlp_exporters
-    ):
+    def test_configure_initializes_telemetry(self, reset_telemetry, mock_otlp_exporters):
         """Test that configure initializes telemetry."""
         from dagger_pytest_otel import plugin
 

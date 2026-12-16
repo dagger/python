@@ -6,8 +6,14 @@ import types
 
 import pytest
 
+try:
+    from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
+except ModuleNotFoundError:
+    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+
 GRPC_EXPORTERS = (
     "opentelemetry.exporter.otlp.proto.grpc.trace_exporter",
+    "opentelemetry.exporter.otlp.proto.grpc.log_exporter",
     "opentelemetry.exporter.otlp.proto.grpc._log_exporter",
 )
 
@@ -59,9 +65,7 @@ class TestTelemetryConfig:
         # Verify TRACEPARENT was present in environment
         assert with_traceparent == "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
 
-    def test_configure_without_traceparent(
-        self, monkeypatch, reset_telemetry, mock_otlp_exporters
-    ):
+    def test_configure_without_traceparent(self, monkeypatch, reset_telemetry, mock_otlp_exporters):
         """Test configuration without TRACEPARENT."""
         from dagger_pytest_otel.config import TelemetryConfig
 
@@ -117,10 +121,7 @@ class TestTelemetryConfig:
 
         TelemetryConfig()._prepare_env()
 
-        assert (
-            os.environ["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"]
-            == "http://127.0.0.1:4318/v1/logs"
-        )
+        assert os.environ["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] == "http://127.0.0.1:4318/v1/logs"
         assert os.environ["OTEL_EXPORTER_OTLP_LOGS_PROTOCOL"] == "http/protobuf"
 
     def test_prepare_env_preserves_generic_endpoint(self, monkeypatch, reset_telemetry):
@@ -201,6 +202,27 @@ class TestProtocol:
         assert isinstance(_get_otlp_exporter(), _GrpcExporter)
         assert isinstance(_get_otlp_log_exporter(), _GrpcExporter)
 
+    def test_grpc_prefers_the_stable_log_exporter(self, monkeypatch, no_otel_env, with_grpc):
+        from dagger_pytest_otel.config import _get_otlp_log_exporter
+
+        stable_exporter = _GrpcExporter()
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "localhost:4317")
+        monkeypatch.setitem(
+            sys.modules,
+            "opentelemetry.exporter.otlp.proto.grpc.log_exporter",
+            types.SimpleNamespace(OTLPLogExporter=lambda: stable_exporter),
+        )
+        assert _get_otlp_log_exporter() is stable_exporter
+
+    def test_grpc_supports_the_legacy_log_exporter(self, monkeypatch, no_otel_env, with_grpc):
+        from dagger_pytest_otel.config import _get_otlp_log_exporter
+
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "localhost:4317")
+        monkeypatch.setitem(
+            sys.modules, "opentelemetry.exporter.otlp.proto.grpc.log_exporter", None
+        )
+        assert isinstance(_get_otlp_log_exporter(), _GrpcExporter)
+
     def test_the_protocol_variable_wins_over_the_scheme(self, monkeypatch, no_otel_env, with_grpc):
         from dagger_pytest_otel.config import _get_otlp_exporter
 
@@ -245,8 +267,6 @@ class TestProtocol:
         assert "http/json" in caplog.text
 
     def test_a_traces_protocol_leaves_logs_on_the_generic_one(self, monkeypatch, no_otel_env):
-        from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
-
         from dagger_pytest_otel.config import TelemetryConfig, _get_otlp_log_exporter
 
         monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")
@@ -259,8 +279,6 @@ class TestProtocol:
         assert isinstance(_get_otlp_log_exporter(), OTLPLogExporter)
 
     def test_logs_follow_the_logs_protocol(self, monkeypatch, no_otel_env):
-        from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
-
         from dagger_pytest_otel.config import _get_otlp_log_exporter
 
         monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "localhost:4318")

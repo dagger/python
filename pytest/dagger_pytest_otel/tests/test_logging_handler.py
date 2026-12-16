@@ -5,6 +5,7 @@ from unittest.mock import Mock, MagicMock
 
 from dagger_pytest_otel.logging_handler import (
     OtelLogHandler,
+    SeverityNumber,
     emit_stdio_log,
     _get_severity,
     _get_stdio_stream,
@@ -12,7 +13,6 @@ from dagger_pytest_otel.logging_handler import (
     STDIO_STREAM_STDERR,
     STDIO_STREAM_ATTR,
 )
-from opentelemetry._logs import SeverityNumber
 from opentelemetry.sdk.trace import TracerProvider
 
 
@@ -100,9 +100,7 @@ class TestOtelLogHandler:
 
         # Mock the otel logger
         mock_logger = MagicMock()
-        monkeypatch.setattr(
-            "dagger_pytest_otel.logging_handler.get_logger", lambda: mock_logger
-        )
+        monkeypatch.setattr("dagger_pytest_otel.logging_handler.get_logger", lambda: mock_logger)
 
         handler.emit(record)
 
@@ -127,9 +125,7 @@ class TestEmitStdioLog:
     def test_emit_stdout(self, monkeypatch):
         """Test emitting a stdout log."""
         mock_logger = Mock()
-        monkeypatch.setattr(
-            "dagger_pytest_otel.logging_handler.get_logger", lambda: mock_logger
-        )
+        monkeypatch.setattr("dagger_pytest_otel.logging_handler.get_logger", lambda: mock_logger)
 
         emit_stdio_log("test output", STDIO_STREAM_STDOUT)
 
@@ -141,9 +137,7 @@ class TestEmitStdioLog:
     def test_emit_stderr(self, monkeypatch):
         """Test emitting a stderr log."""
         mock_logger = Mock()
-        monkeypatch.setattr(
-            "dagger_pytest_otel.logging_handler.get_logger", lambda: mock_logger
-        )
+        monkeypatch.setattr("dagger_pytest_otel.logging_handler.get_logger", lambda: mock_logger)
 
         emit_stdio_log("test error", STDIO_STREAM_STDERR)
 
@@ -155,9 +149,7 @@ class TestEmitStdioLog:
     def test_emit_with_eof(self, monkeypatch):
         """Test emitting with EOF marker."""
         mock_logger = Mock()
-        monkeypatch.setattr(
-            "dagger_pytest_otel.logging_handler.get_logger", lambda: mock_logger
-        )
+        monkeypatch.setattr("dagger_pytest_otel.logging_handler.get_logger", lambda: mock_logger)
 
         emit_stdio_log("final output", STDIO_STREAM_STDOUT, eof=True)
 
@@ -170,9 +162,7 @@ class TestEmitStdioLog:
         span = TracerProvider().get_tracer("test").start_span("test")
         span_context = span.get_span_context()
         mock_logger = Mock()
-        monkeypatch.setattr(
-            "dagger_pytest_otel.logging_handler.get_logger", lambda: mock_logger
-        )
+        monkeypatch.setattr("dagger_pytest_otel.logging_handler.get_logger", lambda: mock_logger)
 
         try:
             emit_stdio_log("test output", STDIO_STREAM_STDOUT, span=span)
