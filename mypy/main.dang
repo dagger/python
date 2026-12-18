@@ -45,6 +45,11 @@ type Mypy {
   """
   args: [String!]! = []
 
+  """
+  Extra workspace-root include patterns for dependency setup and project source.
+  """
+  includeExtraFiles: [String!]! = []
+
   let pythonVersion: String
   let base: Container
 
@@ -72,17 +77,23 @@ type Mypy {
     Extra arguments forwarded to every mypy invocation.
     """
     args: [String!]! = [],
+    """
+    Workspace-root include patterns for every project. Include in-tree build
+    backends and files their metadata hooks read during dependency setup.
+    """
+    includeExtraFiles: [String!]! = [],
   ) {
     self.pythonVersion = version
     self.base = base
     self.scope = scope
     self.defaultVersion = defaultVersion
     self.args = args
+    self.includeExtraFiles = includeExtraFiles
     self
   }
 
   let lib: Pyproject! {
-    pyproject(markers: markers, version: pythonVersion, base: base)
+    pyproject(markers: markers, version: pythonVersion, base: base, includeExtraFiles: includeExtraFiles)
   }
 
   """
@@ -228,10 +239,10 @@ type MypyProject {
     # A project whose config names its files is checked as configured: a path
     # on the command line would override `files` and check everything else.
     let targets = if (configuresFiles(ws)) { [] } else { ["."] }
-    # The environment comes from the library, so the dependency layer
-    # underneath is the same one pytest and the other checker get.
-    # The project itself is not installed: the checker reads first-party code
-    # from the source, so it needs no build backend or compiler.
+    # The checker reads first-party source without installing the project,
+    # so it needs no project build or compiler. uv can still run the build
+    # backend's metadata hooks for a dynamic version or dependencies.
+    # Supply the files those hooks read with includeExtraFiles.
     project.step(
       project.env(ws, with: packages, installProject: false),
       project.uvRun(packages) + ["mypy"] + tool.args + targets

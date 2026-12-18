@@ -112,6 +112,11 @@ type Pytest {
   """
   nesting: Boolean! = true
 
+  """
+  Extra workspace-root include patterns for dependency setup and project source.
+  """
+  includeExtraFiles: [String!]! = []
+
   let pythonVersion: String
   let base: Container
 
@@ -148,6 +153,11 @@ type Pytest {
     code you do not trust.
     """
     nesting: Boolean! = true,
+    """
+    Workspace-root include patterns for every project. Include in-tree build
+    backends and files their metadata hooks read during dependency setup.
+    """
+    includeExtraFiles: [String!]! = [],
   ) {
     self.pythonVersion = version
     self.base = base
@@ -156,11 +166,12 @@ type Pytest {
     self.defaultVersion = defaultVersion
     self.tracing = tracing
     self.nesting = nesting
+    self.includeExtraFiles = includeExtraFiles
     self
   }
 
   let lib: Pyproject! {
-    pyproject(markers: markers, version: pythonVersion, base: base)
+    pyproject(markers: markers, version: pythonVersion, base: base, includeExtraFiles: includeExtraFiles)
   }
 
   """
