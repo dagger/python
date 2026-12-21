@@ -162,9 +162,7 @@ class SpanContextManager:
             span.end()
             raise
 
-    def end_test(
-        self, item: "pytest.Item", outcome: str, reason: Optional[str] = None
-    ) -> None:
+    def end_test(self, item: "pytest.Item", outcome: str, reason: Optional[str] = None) -> None:
         """End a test span with the given outcome and, for a skip, its reason."""
         # Get and remove the node from dict (O(1) lookup)
         node = self._tests.pop(item.nodeid, None)
@@ -319,9 +317,7 @@ def start_test(item: "pytest.Item") -> Span:
     return _context_manager.start_test(item)
 
 
-def end_test(
-    item: "pytest.Item", outcome: str, reason: Optional[str] = None
-) -> None:
+def end_test(item: "pytest.Item", outcome: str, reason: Optional[str] = None) -> None:
     """End a test span."""
     _context_manager.end_test(item, outcome, reason)
 

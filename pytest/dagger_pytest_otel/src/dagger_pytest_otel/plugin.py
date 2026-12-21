@@ -253,9 +253,7 @@ def _capture_test_output(item: pytest.Item, report: TestReport) -> None:
     # This is more reliable than context propagation during pytest hooks.
     test_span = tracer.get_test_span(item)
     if test_span is None:
-        logger.debug(
-            "No active span for test %s, logs may be misattributed", item.nodeid
-        )
+        logger.debug("No active span for test %s, logs may be misattributed", item.nodeid)
 
     # Capture stdout if present
     if hasattr(report, "capstdout") and report.capstdout:
@@ -280,5 +278,3 @@ def _capture_test_output(item: pytest.Item, report: TestReport) -> None:
         reason = _skip_reason(report)
         if reason:
             emit_stdio_log(reason[:8192], STDIO_STREAM_STDOUT, span=test_span)
-
-
