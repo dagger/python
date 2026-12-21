@@ -132,8 +132,7 @@ type Pyproject {
       ])
       .withEnvVariable("UV_CACHE_DIR", "/root/.cache/uv")
       .withMountedCache("/root/.cache/uv", cacheVolume("uv-cache"))
-      # The cache volume and the workdir are different filesystems, so uv's
-      # default hardlink install mode falls back to a copy with a warning.
+      .withEnvVariable("UV_CONCURRENT_INSTALLS", "4")
       .withEnvVariable("UV_LINK_MODE", "copy")
       .withEnvVariable("UV_NO_PROGRESS", "1")
       .withDirectory("/usr/local/bin", uvBinary, include: ["uv", "uvx"])
