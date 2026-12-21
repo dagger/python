@@ -1777,15 +1777,19 @@ type E2e {
       .withNewFile("b/unused.py", "import os\n")
       .withNewFile("c/pyproject.toml", selectionPyproject("c"))
       .withNewFile("c/unused.py", "import sys\n")
-    selectedCheck(
+    let output = selectedCheck(
       ws,
       fixture,
       ["--ruff-project=a", "--ruff-project=b"],
       passed: 1,
       failed: 1,
-      messages: ["check=lint&ruff-project=b", "ruff check failed (ruff check, exit code 1)", "F401"],
+      messages: ["ruff check failed (ruff check, exit code 1)", "F401"],
       module: "ruff",
       settings: "",
+    )
+    assert(
+      output.contains("RuffProject.lint&ruff-project=b") or output.contains("check=lint&ruff-project=b"),
+      "missing ruff failure link for project b:\n" + output,
     )
     null
   }
@@ -1866,15 +1870,19 @@ type E2e {
       .withNewFile("b/main.py", "VALUE: int = 1\n")
       .withNewFile("c/pyproject.toml", selectionPyproject("c"))
       .withNewFile("c/main.py", "VALUE: int = \"not an int\"\n")
-    selectedCheck(
+    let output = selectedCheck(
       ws,
       fixture,
       ["--mypy-project=a", "--mypy-project=b"],
       passed: 1,
       failed: 1,
-      messages: ["check=type-check&mypy-project=b", "environment failed"],
+      messages: ["environment failed"],
       module: "mypy",
       settings: "",
+    )
+    assert(
+      output.contains("MypyProject.typeCheck&mypy-project=b") or output.contains("check=type-check&mypy-project=b"),
+      "missing mypy failure link for project b:\n" + output,
     )
     null
   }
@@ -1902,13 +1910,14 @@ type E2e {
     let result = cli(ws, fixture, modules, config, ["check", "-l", "--all", "-f", "cli"])
     let output = result.stdout + result.stderr
     assert(result.exitCode == 0, "listing failed:\n" + output)
+    let listing = output.split(" --").join("&")
     [
-      "--pytest-project=app --pytest-test-file=tests/test_app.py --pytest-test=test_listed",
-      "--ruff-project=app",
-      "--mypy-project=app",
-      "--ty-project=app",
-      "--uv-project=app",
-    ].map { row => assert(output.contains(row), "listing missed " + row + ":\n" + output) }
+      "&pytest-project=app&pytest-test-file=tests/test_app.py&pytest-test=test_listed",
+      "&ruff-project=app",
+      "&mypy-project=app",
+      "&ty-project=app",
+      "&uv-project=app",
+    ].map { row => assert(listing.contains(row), "listing missed " + row + ":\n" + output) }
     null
   }
 }
