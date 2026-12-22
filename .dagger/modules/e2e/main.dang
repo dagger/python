@@ -14,6 +14,12 @@ type E2e {
   let requiredFixture: String! = "testdata/project-required"
   let ruffTomlFixture: String! = "testdata/project-ruff-toml"
   let regenerateFixture: String! = "testdata/project-regenerate"
+  let dynamicFixture: String! = "testdata/project-dynamic"
+  let dynamicFiles: [String!]! = [
+    dynamicFixture + "/backend/**",
+    dynamicFixture + "/src/dynamic_version/__init__.py",
+    dynamicFixture + "/src/dynamic_version/_version.py",
+  ]
 
   """
   The library as a pyproject.toml consumer sees it.
@@ -431,6 +437,38 @@ type E2e {
   }
 
   """
+  Extra files follow workspace-root patterns and exclusions in both mounts,
+  even when the files are outside the selected project.
+  """
+  extraFilesCheck(ws: Workspace!): Void @check {
+    let workspace = ws.withNewFile(dynamicFixture + "/backend/__pycache__/hidden.py", "hidden = True\n")
+    let project = pyproject(markers: ["pyproject.toml"], includeExtraFiles: dynamicFiles).at(passFixture)
+    let expected = [
+      dynamicFixture + "/backend/backend.py",
+      dynamicFixture + "/src/dynamic_version/__init__.py",
+      dynamicFixture + "/src/dynamic_version/_version.py",
+    ]
+    let pattern = dynamicFixture + "/**/*.py"
+    assertKeys("extra dependency inputs", project.installInputs(workspace).glob(pattern), expected)
+    assertKeys("extra source files", project.source(workspace).glob(pattern), expected)
+
+    let plain = lib.at(dynamicFixture)
+    let empty = pyproject(markers: ["pyproject.toml"], includeExtraFiles: []).at(dynamicFixture)
+    let relative = pyproject(
+      markers: ["pyproject.toml"],
+      includeExtraFiles: ["backend/**", "src/dynamic_version/_version.py"],
+    ).at(dynamicFixture)
+    let inputs = plain.installInputs(ws)
+    let source = plain.source(ws)
+    assert(inputs.glob("**/*.py").isEmpty, "dependency setup included undeclared source")
+    assert(empty.installInputs(ws).digest == inputs.digest, "empty patterns changed dependency inputs")
+    assert(empty.source(ws).digest == source.digest, "empty patterns changed source")
+    assert(relative.installInputs(ws).digest == inputs.digest, "dependency patterns were rebased onto the project")
+    assert(relative.source(ws).digest == source.digest, "project-relative patterns changed source")
+    null
+  }
+
+  """
   A tool version is resolved from what the project pins, so a check does not
   start failing on the day the tool ships a new release.
   """
@@ -491,6 +529,7 @@ type E2e {
   let healthy: [String!]! = [
     "**",
     "!" + otelSource,
+    "!" + dynamicFixture,
     # A pytest fixture: it imports pytest, which a type checker cannot resolve
     # in a project that does not depend on it.
     "!" + skipFixture,
@@ -908,6 +947,59 @@ type E2e {
       lib.base.withExec(["git", "--version"]).stdout.contains("git version"),
       "the default base has no git",
     )
+    null
+  }
+
+  """
+  Dependency setup follows edits to declared metadata files alone.
+  """
+  extraFilesCacheCheck(ws: Workspace!): Void @check {
+    let project = pyproject(markers: ["pyproject.toml"], includeExtraFiles: dynamicFiles).at(dynamicFixture)
+    let inputs = project.installInputs(ws)
+    let same = pyproject(markers: ["pytest.ini", "pyproject.toml"], includeExtraFiles: dynamicFiles).at(dynamicFixture)
+    assert(same.installInputs(ws).digest == inputs.digest, "equal patterns gave different dependency inputs")
+
+    let versionFile = dynamicFixture + "/src/dynamic_version/_version.py"
+    let version = ws.withNewFile(versionFile, "__version__ = '2.0'\n")
+    let test = ws.withNewFile(dynamicFixture + "/tests/test_version.py", "def test_version(): pass\n")
+    assertKeys("changed dependency inputs", project.installInputs(version).changes(inputs).modifiedPaths, [versionFile])
+    let unrelated = project.installInputs(test).changes(inputs)
+    assert(isEmpty(unrelated), "a test edit changed dependency inputs: " + changedPaths(unrelated))
+    null
+  }
+
+  """
+  Each tool needs its own backend and version files for the first uv sync.
+  """
+  dynamicMetadataCheck(ws: Workspace!): Void @check {
+    let setup = "environment failed (uv sync --no-install-workspace --no-install-local"
+    let missingMypy = mypyFailure(ws, dynamicFixture)
+    assert(missingMypy.contains(setup), "mypy without a backend: " + missingMypy)
+    let checkedMypy = mypy(includeExtraFiles: dynamicFiles).projects(ws).get(key: dynamicFixture)
+    run(checkedMypy.typeCheck(ws))
+
+    let missingTy = tyFailure(ws, dynamicFixture)
+    assert(missingTy.contains(setup), "ty without a backend: " + missingTy)
+    let checkedTy = ty(includeExtraFiles: dynamicFiles).projects(ws).get(key: dynamicFixture)
+    run(checkedTy.typeCheck(ws))
+
+    let missingPytest = { pytest(tracing: false).project(ws, dynamicFixture).test(ws); "passed" } rescue {
+      err: Error => err.message
+    }
+    assert(missingPytest.contains(setup), "pytest without a backend: " + missingPytest)
+    let tested = pytest(tracing: false, includeExtraFiles: dynamicFiles).projects(ws).get(key: dynamicFixture)
+    tested.test(ws)
+
+    let broken = ws.withNewFile(
+      dynamicFixture + "/tests/test_version.py",
+      "def test_version() -> None:\n    value: int = 'wrong'\n    assert value == 1\n",
+    )
+    let mypyError = failureOf(checkedMypy.typeCheck(broken))
+    let tyError = failureOf(checkedTy.typeCheck(broken))
+    let pytestError = { tested.test(broken); "passed" } rescue { err: Error => err.message }
+    assert(mypyError.contains("test_version.py"), "mypy missed the type error: " + mypyError)
+    assert(tyError.contains("test_version.py"), "ty missed the type error: " + tyError)
+    assert(pytestError.contains("test_version.py"), "pytest missed the failing test: " + pytestError)
     null
   }
 
@@ -1426,6 +1518,7 @@ type E2e {
   let pytestHealthy: [String!]! = [
     "**",
     "!" + otelSource,
+    "!" + dynamicFixture,
     "!" + testFailFixture,
     "!" + nestedChildFixture,
     "!" + excludedFixture,

@@ -889,8 +889,7 @@ type PythonProject {
   pyproject.toml of each uv workspace member and path source it absorbs (see
   `absorbed`), and the extra include files.
 
-  A source edit changes none of them, nor does an edit to an unrelated
-  project's pyproject.toml, so the dependency layer stays cached.
+  Edits outside these inputs leave the dependency layer cached.
   """
   installInputs(ws: Workspace!): Directory! {
     ws.directory(
@@ -968,14 +967,12 @@ type PythonProject {
   mypy and ty need it because a checker that cannot see the installed packages
   cannot resolve third-party imports, and reports errors that are not real.
 
-  Dependencies are installed before any source is mounted (see
-  `dependencies`), so editing the source reinstalls only the project itself.
-
-  With `installProject` false, the project itself is not installed: a type
-  checker reads first-party code from the source, so it needs neither the
-  project's build backend nor a compiler for a native extension, and a
-  source edit rebuilds nothing. Its uv workspace members and path sources are
-  still installed, when it has any, since its imports of them resolve there.
+  uv installs dependencies from `installInputs` before mounting the full
+  source. With `installProject` false, a type checker reads first-party code
+  from source, avoiding the project build and the need for a compiler.
+  Resolving dynamic metadata can still run the build backend's metadata
+  hooks. Use `includeExtraFiles` for the backend and the files it reads.
+  uv still installs workspace members and path sources, when present.
   """
   env(
     ws: Workspace!,

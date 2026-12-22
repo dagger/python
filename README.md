@@ -161,7 +161,7 @@ steps:
 1. `uv sync --locked --no-install-workspace --no-install-local`, with only the
    files uv reads mounted: the project's `pyproject.toml`, `uv.lock`,
    `.python-version` and `uv.toml`, and the `pyproject.toml` of each uv
-   workspace member or path source it owns. The three tools share this layer.
+   workspace member or path source it owns, plus any `includeExtraFiles`.
 2. The tool is resolved against those dependencies: `mypy==…`, `ty==…`, or
    `pytest==…` with the bundled `dagger-pytest-otel` plugin.
 3. The source is mounted. For pytest, `uv sync --locked` then installs the
@@ -169,12 +169,25 @@ steps:
    itself — they read first-party code from the source — and install only its
    uv workspace members and path sources, when it has any.
 
-A source edit leaves steps 1 and 2 cached. For mypy and ty nothing is
-installed after it, so only the checker runs again, and a project whose build
-needs a compiler or a slow build backend is type checked without one. An edit
-to an unrelated project's `pyproject.toml`, or to the workspace's
-`dagger.toml` or `dagger.lock`, which are never mounted as project source,
-leaves the environment cached too.
+Because mypy and ty skip installation, they need no project build or
+compiler for native extensions. In step 1, uv can still run the build
+backend's metadata hooks to resolve a dynamic version or dependencies.
+Use `includeExtraFiles` to supply an in-tree backend and any files those
+hooks read. For Pillow at the workspace root, run
+
+```sh
+dagger settings mypy includeExtraFiles '["_custom_build/**","src/PIL/__init__.py","src/PIL/_version.py"]'
+```
+
+Set `includeExtraFiles` separately for mypy, ty and pytest. Paths and globs
+are relative to the workspace root and apply to every selected project.
+For Pillow under `libs/pillow`, use `libs/pillow/_custom_build/**` and prefix
+both version paths with `libs/pillow/` too.
+
+Matched files become inputs to dependency setup as well as project source.
+Editing one reruns step 1 for that tool. Keep the patterns narrow so other
+source edits leave steps 1 and 2 cached. Tools share the dependency layer
+only when their environment settings, including `includeExtraFiles`, match.
 
 `--locked` is dropped for a project with no `uv.lock`; with one, a stale
 lockfile fails the environment rather than being re-resolved behind the
@@ -414,6 +427,7 @@ mount.
 | Setting          | Default   | Meaning                                                     |
 | ---------------- | --------- | ----------------------------------------------------------- |
 | `scope`          | `["**"]`  | Project roots to test.                                      |
+| `includeExtraFiles` | `[]`   | Workspace-root patterns for extra files in [dependency setup](#the-python-environment) and project source. |
 | `args`           | `["-v"]`  | Extra arguments for pytest.                                 |
 | `defaultVersion` | `9.1.1`   | pytest for a project that pins none.                        |
 | `tracing`        | `true`    | Load the bundled OpenTelemetry plugin.                      |
@@ -512,6 +526,7 @@ failing it would be wrong.
 | Setting          | Default                   | Meaning                                    |
 | ---------------- | ------------------------- | ------------------------------------------ |
 | `scope`          | `["**"]`                  | Project roots to type check.               |
+| `includeExtraFiles` | `[]`                   | Workspace-root patterns for extra files in [dependency setup](#the-python-environment) and project source. |
 | `defaultVersion` | mypy `2.3.1`, ty `0.0.78` | The checker for a project that pins none.  |
 | `args`           | `[]`                      | Extra arguments for every run, e.g. `["--strict"]`. |
 | `version`        | `3.14`                    | Python version of the default base image.  |
@@ -563,7 +578,7 @@ On a project:
 | `container`              | That source, on the base image, with the project root as workdir.  |
 | `dependencies`           | The base with the project's dependencies installed, from `install-inputs` alone. |
 | `env`                    | `dependencies` with the source mounted and the project installed (or, with `installProject: false`, only its local members). |
-| `install-inputs`         | The files `uv sync` reads: the project's and its members' `pyproject.toml`, `uv.lock`, `.python-version`, `uv.toml`. |
+| `install-inputs`         | The files `uv sync` reads: the project's and its members' `pyproject.toml`, `uv.lock`, `.python-version`, `uv.toml` and `includeExtraFiles`. |
 | `has-local-dependencies` | Whether the project has uv workspace members or path sources.      |
 | `required-spec`          | The `required-version` a project declares for a tool, exact or a range. |
 | `version-satisfies`      | Whether a version satisfies a PEP 440 specifier set.               |
