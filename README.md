@@ -259,15 +259,24 @@ start and end, and if even the list of them does not fit, every check fails
 saying how many tests failed. A crash or an out-of-memory kill fails every test
 that has no result, with the exit status and the end of the output.
 
-The engine keeps a run that passed and never one that failed, so a failed test
-runs again in the next session that asks for it, and a project whose run passed
-is not run again. The passing tests of a failed run are not kept: the next
-session runs pytest again, and each check it asks for, passed before or not,
-reads the new run. Within one session the checks of a project share the failed
-run, and a project whose environment does not build tries to build it once, not
-once per check: `pytest` asks the library's `environment-failure` first and
-runs its command through `attempt`, which both return a failure as a value kept
-for the session alone.
+The engine keeps a run that passed and never one that failed, so a project
+whose run passed is not run again, and a failed test runs again in the next
+session that asks for it. Within one session the checks of a project share the
+failed run, and a project whose environment does not build tries to build it
+once, not once per check: `pytest` asks the library's `environment-failure`
+first and runs its command through `attempt`, which both return a failure as a
+value kept for the session alone.
+
+A rerun runs pytest again over the project, but a check that passed before can
+be kept as it is. In a workspace with a content identity, such as a Git ref in
+CI, the engine keeps a passing check by its inputs, whichever other checks of
+its project failed, so that check reports its earlier pass whether or not its
+test passes in the new run. A host checkout has no such identity, and its
+checks read the new run. So in a Git-ref workspace, tests whose outcome depends
+on something outside the check's inputs can leave every check of a project
+passed over several runs although no run passed them all. A test `-x` or
+`--maxfail` never reached is reported as passed, so there its check can be kept
+although the test has never run.
 
 A failed test fails its own check, with the output of every parameter or
 method that failed. A test file that fails to import, skips at module level
