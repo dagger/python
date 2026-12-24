@@ -236,9 +236,9 @@ pytest goes one level further, as `go test` does in `dagger/go`. Each selected
 top-level test — a module-level `test…` function, with all its parameters, or
 a `Test…` class, with all its tests — has its own check. Every test check of a
 project receives the same engine-filtered `tests` collection and calls the same
-helper, which runs one pytest command and returns a shared report. The engine
-deduplicates the identical container operations, so a project's selected
-tests cost one pytest run, however many checks they are:
+helper, which runs one pytest command and returns a shared report. The checks
+build the same command, and the engine runs it once for all of them, so a
+project's selected tests cost one pytest run, however many checks they are:
 
 - With nothing selected out at any level, pytest runs the project as it
   collects it, honouring its own `testpaths` and `python_files`.
@@ -249,11 +249,25 @@ tests cost one pytest run, however many checks they are:
 
 The command is built from the sorted selection, so every check builds the
 same bytes. The bundled plugin is loaded by name, so pytest-xdist workers
-(`-n` in `args`) load it too and apply the same selection where they collect. It runs with `--continue-on-collection-errors` and never raises;
-the bundled runner writes every report pytest makes as a JSON line, and an
-indexer reads that report once and writes one bounded result per check. Each
-check reads its own: failure messages keep the last 32 KiB of each diagnostic
-stream, and no result exceeds 96 KiB, however large the run.
+(`-n` in `args`) load it too and apply the same selection where they collect.
+It runs with `--continue-on-collection-errors`; the bundled runner writes every
+report pytest makes as a JSON line. A bundled script runs pytest and reads
+those lines in the same step, and the step fails when any check does, with one
+last line of output naming the failed checks and their messages. That line is
+at most 90 KiB: with very many failures the messages are cut, keeping their
+start and end, and if even the list of them does not fit, every check fails
+saying how many tests failed. A crash or an out-of-memory kill fails every test
+that has no result, with the exit status and the end of the output.
+
+The engine keeps a run that passed and never one that failed, so a failed test
+runs again in the next session that asks for it, and a project whose run passed
+is not run again. The passing tests of a failed run are not kept: the next
+session runs pytest again, and each check it asks for, passed before or not,
+reads the new run. Within one session the checks of a project share the failed
+run, and a project whose environment does not build tries to build it once, not
+once per check: `pytest` asks the library's `environment-failure` first and
+runs its command through `attempt`, which both return a failure as a value kept
+for the session alone.
 
 A failed test fails its own check, with the output of every parameter or
 method that failed. A test file that fails to import, skips at module level
@@ -585,7 +599,8 @@ On a project:
 | `sync-flags`             | `--locked` when the project has a `uv.lock`.                       |
 | `uv-run`                 | The start of a `uv run` command for a tool in `env`.               |
 | `step`                   | Run a command, failing with its name, command, exit code and output. |
-| `attempt`                | Run a command whatever its exit code, its output redirected to files, for a tool whose report several checks share. |
+| `environment-failure`    | Why `env` with the same arguments does not build, or null, for a tool whose run several checks share. |
+| `attempt`                | Run a command and return its exit code and, when it fails, the end of its output, for the same. |
 | `absorbed`               | uv workspace members and path sources below this project that belong to it. |
 | `version-from-vcs`       | Whether the project's version comes from version control.          |
 | `sets-key`               | Whether a config file sets a key in a section.                     |

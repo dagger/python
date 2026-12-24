@@ -1650,7 +1650,15 @@ type E2e {
   The engine's own CLI, run over a fixture workspace whose dagger.toml is
   `config`, with this repository's library and `modules` mounted at /source.
   """
-  let cli(ws: Workspace!, fixture: Directory!, modules: [String!]!, config: String!, args: [String!]!): Container! {
+  let cli(
+    ws: Workspace!,
+    fixture: Directory!,
+    modules: [String!]!,
+    config: String!,
+    args: [String!]!,
+    # Tells otherwise identical sessions apart, so each is its own exec.
+    attempt: String! = "",
+  ): Container! {
     container
       .from("alpine:3.24.1")
       # The CLI's workspace is this container, and discovery searches it with
@@ -1672,6 +1680,7 @@ type E2e {
       .withNewFile("/work/.git/HEAD", "ref: refs/heads/main\n")
       .withNewFile("/work/dagger.toml", config)
       .withWorkdir("/work")
+      .withEnvVariable("ATTEMPT", attempt)
       .withExec(["/dev/.dagger/dagger", "--progress=report"] + args, expect: ANY, daggerInDaggerNewSession: true)
   }
 
@@ -1977,6 +1986,150 @@ type E2e {
       output.contains("MypyProject.typeCheck&mypy-project=b") or output.contains("check=type-check&mypy-project=b"),
       "missing mypy failure link for project b:\n" + output,
     )
+    null
+  }
+
+  """
+  Projects whose checks fail with the time their tool ran at: two failing
+  tests of one file, a `uv sync` that fails in the build of a project with two
+  tests, and a mypy plugin that fails to load. One more project passes. `nonce`
+  keeps the sources unlike those of any earlier run, so nothing of this run is
+  in the cache before it.
+  """
+  let rerunFixture(nonce: String!): Directory! {
+    let note = "# " + nonce + "\n"
+    directory
+      .withNewFile("failing/pyproject.toml", selectionPyproject("failing"))
+      .withNewFile(
+        "failing/tests/test_a.py",
+        note + "import time\n\nRAN = time.time_ns()\n\n\ndef test_fails():\n    raise AssertionError(\"FAILED-RAN-AT %d\" % RAN)\n\n\ndef test_fails_too():\n    raise AssertionError(\"FAILED-RAN-AT %d\" % RAN)\n\n\ndef test_passes():\n    pass\n",
+      )
+      .withNewFile("passing/pyproject.toml", selectionPyproject("passing"))
+      .withNewFile("passing/tests/test_untouched.py", note + "def test_ok():\n    pass\n")
+      .withNewFile(
+        "broken/pyproject.toml",
+        selectionPyproject("broken") + "\n[build-system]\nrequires = []\nbuild-backend = \"backend\"\nbackend-path = [\".\"]\n",
+      )
+      .withNewFile(
+        "broken/backend.py",
+        note + "import time\n\n\ndef build_editable(*args):\n    raise RuntimeError(\"SYNC-RAN-AT %d\" % time.time_ns())\n\n\nbuild_wheel = build_sdist = build_editable\n",
+      )
+      .withNewFile("broken/tests/test_b.py", note + "def test_one():\n    pass\n\n\ndef test_two():\n    pass\n")
+      .withNewFile("plugged/pyproject.toml", selectionPyproject("plugged") + "\n[tool.mypy]\nplugins = [\"plugin.py\"]\n")
+      .withNewFile("plugged/plugin.py", note + "import time\n\nraise RuntimeError(\"MYPY-RAN-AT %d\" % time.time_ns())\n")
+  }
+
+  # The output of one more session of every check of the fixture, a CLI of
+  # its own. It fails. One check at a time: calls in flight together are joined
+  # whatever they are scoped to, and would hide a result that is not shared.
+  let rerunSession(ws: Workspace!, fixture: Directory!, attempt: String!): String! {
+    let config = moduleConfig("pytest", "nesting = false\n") + "\n" + moduleConfig("mypy", "scope = [\"plugged\"]\n")
+    let result = cli(ws, fixture, ["pytest", "mypy"], config, ["check", "--generated=false", "-j", "1"], attempt: attempt)
+    let output = result.stdout + result.stderr
+    assert(result.exitCode != 0, "the failing checks passed:\n" + output)
+    output
+  }
+
+  # The distinct times that `kind` ran at, as a session's output shows them.
+  let ranAt(output: String!, kind: String!): [String!]! {
+    output.matchAll((kind + "-RAN-AT ([0-9]+)") :: Regexp!).map { m => m.captures[0] ?? "" }.uniq
+  }
+
+  """
+  A failed check runs again in the next session that asks for it, rather than
+  showing the failure the engine kept, and a passing project is not run again.
+  Within a session every check of a project reads one run of its tool, also
+  when that run failed.
+  """
+  rerunFailedCheck(ws: Workspace!): Void @check {
+    let fixture = rerunFixture(Random.string)
+    let first = rerunSession(ws, fixture, "1")
+    let second = rerunSession(ws, fixture, "2")
+    let problems = ["FAILED", "SYNC", "MYPY"].map { kind =>
+      let before = ranAt(first, kind)
+      let after = ranAt(second, kind)
+      if (before.length != 1 or after.length != 1) {
+        kind + ": want one run in each session, got [" + before.join(", ") + "] and [" + after.join(", ") + "]"
+      } else if (before == after) {
+        kind + " did not run again: the second session shows the first one's failure, of " + before.join("")
+      } else {
+        ""
+      }
+    }.filter { problem => problem != "" }
+    let sessions = "\n\n-- first session:\n" + first + "\n-- second session:\n" + second
+    assert(problems.isEmpty, problems.join("\n") + sessions)
+    # The CLI sums up the tests pytest reported in the session, so a project
+    # whose run the engine kept is not listed.
+    let ran = "tests/test_untouched.py  1 passed"
+    assert(first.contains(ran), "the passing project did not run in the first session" + sessions)
+    assert(second.contains(ran) == false, "the passing project ran again" + sessions)
+    null
+  }
+
+  """
+  The pytest report script's own tests, for what no session of checks reaches
+  cheaply, on the default Python and on an old one a custom base may bring.
+  """
+  pytestReportHelperCheck(ws: Workspace!): Void @check {
+    ["python:3.8-slim", "python:3.14-slim"].map { image =>
+      container
+        .from(image)
+        .withDirectory("/helpers", ws.directory("/pytest/helpers/pytest-report"))
+        .withWorkdir("/helpers")
+        .withExec(["python", "-m", "unittest", "-v", "test_dagger_pytest_index"])
+        .sync
+    }
+    null
+  }
+
+  """
+  A run that ends abruptly, or reports more than fits in a failed exec's
+  output, still fails each of its checks, saying why: a segfault ends pytest
+  part way, a killed reporter leaves no report at all, and long failures are
+  cut to fit, each check keeping its own.
+  """
+  pytestAbruptEndCheck(ws: Workspace!): Void @check {
+    let loud = ["alpha", "beta", "gamma", "delta"]
+    let fixture = directory
+      .withNewFile("crashed/pyproject.toml", selectionPyproject("crashed"))
+      .withNewFile(
+        "crashed/tests/test_a.py",
+        "import ctypes\n\n\ndef test_before():\n    pass\n\n\ndef test_crashes():\n    ctypes.string_at(0)\n\n\ndef test_never_ran():\n    pass\n",
+      )
+      .withNewFile("killed/pyproject.toml", selectionPyproject("killed"))
+      .withNewFile(
+        "killed/tests/test_a.py",
+        "import os\nimport signal\n\n\ndef test_kills_the_reporter():\n    os.kill(os.getppid(), signal.SIGKILL)\n\n\ndef test_beside_it():\n    pass\n",
+      )
+      .withNewFile("loud/pyproject.toml", selectionPyproject("loud"))
+      .withNewFile(
+        "loud/tests/test_a.py",
+        loud.map { name =>
+          # In capitals only in the error itself, not in the source a
+          # traceback quotes.
+          "def test_" + name + "():\n    raise AssertionError(\"x\" * 100000 + \" " + name + "\".upper())\n"
+        }.join("\n\n"),
+      )
+    let output = selectedCheck(
+      ws,
+      fixture,
+      [],
+      passed: 0,
+      failed: 9,
+      settings: "nesting = false\ntracing = false\n",
+    )
+    # The checks' own messages: the CLI prints the run's log, after a bar, too.
+    let messages = output.split("\n").filter { line => line.contains("┃") == false }.join("\n")
+    let expected = [
+      "crashed/tests/test_a.py::test_never_ran: shared pytest command failed (pytest exit 139)",
+      "Fatal Python error: Segmentation fault",
+      "killed/tests/test_a.py::test_beside_it: shared pytest command failed (pytest exit ",
+      "[...]",
+    ] + loud.map { name => "loud/tests/test_a.py::test_" + name + ": test_" + name + " failed" }
+      + ["x ALPHA", "x BETA", "x GAMMA", "x DELTA"]
+    expected.map { message =>
+      assert(messages.contains(message), "missing " + message + ":\n" + output)
+    }
     null
   }
 

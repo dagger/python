@@ -1,24 +1,43 @@
-"""Read one shared pytest report and write a bounded result for each test check.
+"""Run one shared pytest command and report every test check that failed.
 
-    python -I dagger_pytest_index.py --report FILE --stdout FILE --stderr FILE \
-        --selection FILE --exit-code N --output DIR
+    python -I dagger_pytest_index.py --report FILE --selection FILE [--filter] \
+        -- PYTEST_ARGS
+
+Runs dagger_pytest_report.py beside this file as a child, passing its output
+through, then reads the report it wrote into one result per test check.
 
 The selection is a JSON list of {"path", "names"}: the test files of one
 project, relative to its root, and the top-level tests of each that are
-checks. The report is the JSON lines dagger_pytest_report.py wrote.
+checks. With --filter, pytest runs only those.
 
-Every check gets a file at DIR/<file rank>/<test rank>, ranks counted in byte
-order, so a file or test name never becomes a path. An empty file is a pass;
-anything else is the check's failure message, at most 96 KiB however large the
-report is.
+The exit code is 0 only when every check passes; otherwise it is pytest's own,
+or 1 when pytest passed, so that the engine does not keep a failed run. A
+failed run ends with one line of JSON naming the failed checks:
+
+    {"tests": N, "count": K, "overflow": false, "texts": [...],
+     "failed": [{"ranks": [...], "text": [...]}]}
+
+A check's rank is its place among all the selected tests, in byte order of
+file then name, so a name never has to be matched. Its message is the texts at
+the indices of "text", joined by newlines; checks that share a message share
+an entry. The engine keeps only the last 100 KiB of a failed command's output,
+so the line is at most 90 KiB: texts are cut to fit, and past what fits even
+then, "overflow" says that no check is listed.
 """
 
 import argparse
 import json
 import os
+import selectors
+import subprocess
 import sys
+import time
 
 DIAGNOSTIC_LIMIT = 32 << 10
+PRINT_LIMIT = 90 << 10
+# How long output is still read after pytest exits, so that a process a test
+# left running, which holds the pipes open, does not hold up the run.
+DRAIN_SECONDS = 1
 
 
 class Tail:
@@ -185,51 +204,161 @@ def read_events(path):
     return events
 
 
-def read_tail(path, header):
-    tail = Tail()
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            while True:
-                chunk = f.read(1 << 16)
-                if not chunk:
-                    break
-                tail.add(chunk)
-    except FileNotFoundError:
-        pass
-    if not tail.data:
+class Stream:
+    """One of pytest's output pipes: passed through, and its end kept."""
+
+    def __init__(self, pipe, out):
+        self.pipe = pipe
+        self.out = out
+        self.data = bytearray()
+        self.truncated = False
+        self.newline = True
+
+    def forward(self, chunk):
+        self.out.write(chunk)
+        self.out.flush()
+        self.newline = chunk.endswith(b"\n")
+        self.data += chunk
+        if len(self.data) > DIAGNOSTIC_LIMIT:
+            del self.data[:-DIAGNOSTIC_LIMIT]
+            self.truncated = True
+
+    def tail(self, header):
+        if not self.data:
+            return ""
+        text = self.data.decode("utf-8", "replace")
+        if not text.endswith("\n"):
+            text += "\n"
+        if self.truncated:
+            text = "[earlier output omitted; showing diagnostic tail]\n" + text
+        return header + "\n" + text
+
+
+def run(command):
+    """The exit status of command, and its stdout and stderr as Streams.
+
+    It is done when the command exits, not when its pipes close.
+    """
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    stdout = Stream(proc.stdout, sys.stdout.buffer)
+    stderr = Stream(proc.stderr, sys.stderr.buffer)
+    deadline = None
+    with selectors.DefaultSelector() as selector:
+        for stream in (stdout, stderr):
+            selector.register(stream.pipe, selectors.EVENT_READ, stream)
+        while selector.get_map():
+            if deadline is None and proc.poll() is not None:
+                deadline = time.monotonic() + DRAIN_SECONDS
+            # Once the command has exited, only what is already there.
+            ready = selector.select(0.1 if deadline is None else 0)
+            if deadline is not None and (not ready or time.monotonic() > deadline):
+                break
+            for key, _ in ready:
+                chunk = os.read(key.fd, 1 << 16)
+                if chunk:
+                    key.data.forward(chunk)
+                else:
+                    selector.unregister(key.fileobj)
+    status = proc.wait()
+    # A shell's status for a command a signal killed: a segfault is 139.
+    return 128 - status if status < 0 else status, stdout, stderr
+
+
+def cut(text, limit):
+    """text within limit characters, keeping its start and its end."""
+    if len(text) <= limit:
+        return text
+    if limit == 0:
         return ""
-    tail.data = header + "\n" + tail.data
-    return tail
+    head = limit // 3
+    return text[:head] + "\n[...]\n" + text[len(text) - (limit - head):]
 
 
-def main():
+def encode(line):
+    return line.encode("utf-8", "replace")
+
+
+def failed_report(tests, failed):
+    """The line naming the failed checks, from their (rank, message) pairs."""
+    texts = {}
+    entries = {}
+    for rank, message in failed:
+        # A message's first line usually names the test and the rest is shared,
+        # so the two are kept apart.
+        text = tuple(texts.setdefault(part, len(texts)) for part in message.split("\n", 1))
+        entries.setdefault(text, []).append(rank)
+    texts = sorted(texts, key=texts.get)
+
+    def line(limit, overflow=False):
+        report = {"tests": tests, "count": len(failed), "overflow": overflow, "texts": [], "failed": []}
+        if not overflow:
+            report["texts"] = [cut(text, limit) for text in texts]
+            report["failed"] = [{"ranks": ranks, "text": list(text)} for text, ranks in entries.items()]
+        return encode(json.dumps(report, ensure_ascii=False, separators=(",", ":")))
+
+    longest = max(len(text) for text in texts)
+    best = line(longest)
+    if len(best) <= PRINT_LIMIT:
+        return best
+    best = line(0)
+    if len(best) > PRINT_LIMIT:
+        return line(0, overflow=True)
+    low, high = 1, longest
+    while low <= high:
+        middle = (low + high) // 2
+        cut_line = line(middle)
+        if len(cut_line) <= PRINT_LIMIT:
+            best, low = cut_line, middle + 1
+        else:
+            high = middle - 1
+    return best
+
+
+def main(argv):
     parser = argparse.ArgumentParser()
-    for flag in ("--report", "--stdout", "--stderr", "--selection", "--output"):
-        parser.add_argument(flag, required=True)
-    parser.add_argument("--exit-code", type=int, required=True)
-    args = parser.parse_args()
+    parser.add_argument("--report", required=True)
+    parser.add_argument("--selection", required=True)
+    parser.add_argument("--filter", action="store_true")
+    split = argv.index("--")
+    args = parser.parse_args(argv[:split])
     with open(args.selection, encoding="utf-8") as f:
         selections = json.load(f)
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    command = [sys.executable, os.path.join(here, "dagger_pytest_report.py"), "--report", args.report]
+    if args.filter:
+        command += ["--selection", args.selection]
+    status, stdout, stderr = run(command + argv[split:])
+
     results = summarize(
         read_events(args.report),
         selections,
-        args.exit_code,
-        read_tail(args.stdout, "-------- pytest output --------"),
-        read_tail(args.stderr, "-------- pytest stderr --------"),
+        status,
+        stdout.tail("-------- pytest output --------"),
+        stderr.tail("-------- pytest stderr --------"),
     )
-    # The same byte-order ranks PytestResults.assertPassed counts.
+    # The same byte-order ranks PytestResults counts.
     key = lambda text: text.encode("utf-8")
-    for file_rank, s in enumerate(sorted(selections, key=lambda s: key(s["path"]))):
-        for test_rank, name in enumerate(sorted(s["names"], key=key)):
-            out = os.path.join(args.output, str(file_rank), str(test_rank))
-            os.makedirs(os.path.dirname(out), exist_ok=True)
-            with open(out, "w", encoding="utf-8") as f:
-                f.write(results[(s["path"], name)])
+    ordered = [
+        results[(s["path"], name)]
+        for s in sorted(selections, key=lambda s: key(s["path"]))
+        for name in sorted(s["names"], key=key)
+    ]
+    failed = [(rank, message) for rank, message in enumerate(ordered) if message]
+    if not failed and status == 0:
+        return 0
+    if not stdout.newline:
+        sys.stdout.buffer.write(b"\n")
+    # Nothing is printed after this line: it is how the caller finds it.
+    if failed:
+        sys.stdout.buffer.write(failed_report(len(ordered), failed) + b"\n")
+    sys.stdout.buffer.flush()
+    return status or 1
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main(sys.argv[1:]))
     except Exception as err:  # noqa: BLE001 - one line, not a traceback
         print("pytest report indexer: %s" % err, file=sys.stderr)
         sys.exit(1)
