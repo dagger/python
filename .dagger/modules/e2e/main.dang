@@ -1867,6 +1867,32 @@ type E2e {
   }
 
   """
+  A test -x stopped pytest short of fails rather than passing, which would be
+  kept as a pass it never had, also when the project's own -k deselects some of
+  it. One -k deselects whole still passes.
+  """
+  selectedStoppedEarlyCheck(ws: Workspace!): Void @check {
+    selectedCheck(
+      ws,
+      reportingFixture.withNewFile(
+        "r/tests/test_visible.py",
+        "def test_visible():\n    raise AssertionError(\"stops the run\")\n\n\ndef test_never_reached():\n    pass\n\n\n"
+          + "class TestPartly:\n    def test_drop(self):\n        pass\n\n    def test_keep(self):\n        pass\n\n\n"
+          + "class TestGone:\n    def test_drop(self):\n        pass\n",
+      ),
+      ["--pytest-project=r"],
+      passed: 2,
+      failed: 3,
+      messages: [
+        "test_never_reached: did not run: pytest stopped at an earlier failure",
+        "TestPartly: did not run: pytest stopped at an earlier failure",
+      ],
+      settings: "nesting = false\nargs = [\"-x\", \"-k\", \"not drop\"]\n",
+    )
+    null
+  }
+
+  """
   For ruff, as for mypy, ty and uv, a project is a check of its own: each
   selected project runs its own command and fails on its own, a project left
   out is not run, and no collection-level check runs them a second time.

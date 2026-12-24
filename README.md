@@ -256,8 +256,11 @@ those lines in the same step, and the step fails when any check does, with one
 last line of output naming the failed checks and their messages. That line is
 at most 90 KiB: with very many failures the messages are cut, keeping their
 start and end, and if even the list of them does not fit, every check fails
-saying how many tests failed. A crash or an out-of-memory kill fails every test
-that has no result, with the exit status and the end of the output.
+saying how many tests failed. After a crash or an out-of-memory kill, if no test
+had failed before it, every selected test fails, those that had passed
+included; otherwise those that had passed stay passed and the unfinished ones
+fail. An unfinished test's failure shows the exit status and the end of the
+output.
 
 The engine keeps a run that passed and never one that failed, so a project
 whose run passed is not run again, and a failed test runs again in the next
@@ -274,9 +277,7 @@ its project failed, so that check reports its earlier pass whether or not its
 test passes in the new run. A host checkout has no such identity, and its
 checks read the new run. So in a Git-ref workspace, tests whose outcome depends
 on something outside the check's inputs can leave every check of a project
-passed over several runs although no run passed them all. A test `-x` or
-`--maxfail` never reached is reported as passed, so there its check can be kept
-although the test has never run.
+passed over several runs although no run passed them all.
 
 A failed test fails its own check, with the output of every parameter or
 method that failed. A test file that fails to import, skips at module level
@@ -287,8 +288,8 @@ command: it belongs to none of them, and passing them would hide it. A
 selected test pytest never runs while its file passes fails, saying it did not
 run, rather than passing with nothing behind it — a test class with an
 `__init__` is the usual case. A test the project's own `-m`, `-k` or `addopts`
-deselects passes, and so does a test `-x` or `--maxfail` never reached after
-a reported failure. Otherwise passing tests pass.
+deselects passes. A test `-x` or `--maxfail` left any part of unrun fails,
+saying pytest stopped at an earlier failure. Otherwise passing tests pass.
 
 Logs and test spans belong to the check that started the shared command;
 the other checks share its result. A whole-project run also runs the

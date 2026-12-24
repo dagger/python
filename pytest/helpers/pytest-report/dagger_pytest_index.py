@@ -38,6 +38,9 @@ PRINT_LIMIT = 90 << 10
 # How long output is still read after pytest exits, so that a process a test
 # left running, which holds the pipes open, does not hold up the run.
 DRAIN_SECONDS = 1
+# The message of every test -x or --maxfail stopped the session short of. It
+# names no test, so that the report carries it once; the check's error names it.
+UNREACHED = "did not run: pytest stopped at an earlier failure"
 
 
 class Tail:
@@ -65,6 +68,7 @@ class Test:
     def __init__(self):
         self.observed = False
         self.failed = False
+        self.items = set()  # what pytest was to run of it
         self.started = set()
         self.finished = set()
         self.log = Tail()
@@ -105,6 +109,10 @@ def summarize(events, selections, exit_code, stdout, stderr):
             continue
         f = files.get(e.get("path"))
         t = f.tests.get(e.get("name")) if f is not None else None
+        if kind == "items":
+            if t is not None:
+                t.items.update(e["nodeids"])
+            continue
         if kind == "deselected":
             # Left out by the project's own -k, -m or addopts.
             if t is not None:
@@ -172,6 +180,10 @@ def summarize(events, selections, exit_code, stdout, stderr):
                         s["path"], exit_code, str(f.log))
                 elif t.observed and t.started - t.finished:
                     failure = "%s did not finish (pytest exit %d)\n%s" % (name, exit_code, tails)
+                elif stopped and any_failure and t.items - t.finished:
+                    # A passing check is kept, so one that never ran in full
+                    # must fail. Deselecting some of it does not run the rest.
+                    failure = UNREACHED
                 elif t.observed or f.skipped:
                     pass
                 elif exit_code == 0:
@@ -179,9 +191,7 @@ def summarize(events, selections, exit_code, stdout, stderr):
                     # pytest does not collect, such as a test class with __init__.
                     failure = "%s did not run: pytest passed %s without it\n%s" % (name, s["path"], str(stdout))
                 elif stopped and any_failure:
-                    # -x or --maxfail stopped the session at a reported failure,
-                    # so later tests have no result. That failure is not theirs.
-                    pass
+                    failure = UNREACHED
                 else:
                     failure = "no result for %s (pytest exit %d)\n%s" % (name, exit_code, tails)
             if len(failure) > 3 * DIAGNOSTIC_LIMIT:

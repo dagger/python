@@ -54,6 +54,47 @@ class Run(unittest.TestCase):
         self.assertLess(len(stderr.tail("err")), index.DIAGNOSTIC_LIMIT + 100)
 
 
+class Summarize(unittest.TestCase):
+    def test_a_test_pytest_stopped_before_fails(self):
+        events = [
+            {"type": "test", "nodeid": "t.py::test_a", "path": "t.py", "name": "test_a",
+             "when": "call", "outcome": "failed", "longrepr": "boom"},
+            {"type": "finish", "exitstatus": 1, "stopped": True},
+        ]
+        selections = [{"path": "t.py", "names": ["test_a", "test_b", "test_c"]}]
+        results = index.summarize(events, selections, 1, "", "")
+        self.assertIn("boom", results[("t.py", "test_a")])
+        self.assertEqual(
+            [results[("t.py", name)] for name in ("test_b", "test_c")],
+            [index.UNREACHED] * 2,
+        )
+
+    def test_a_test_pytest_stopped_part_way_through_fails(self):
+        def event(kind, name, *nodeids, **more):
+            return dict(type=kind, path="t.py", name=name, nodeids=list(nodeids), **more)
+
+        def report(name, nodeid, when, outcome="passed"):
+            return event("test", name, nodeid=nodeid, when=when, outcome=outcome)
+
+        events = [
+            event("deselected", "TestPartly", nodeid="t.py::TestPartly::test_drop"),
+            event("deselected", "TestGone", nodeid="t.py::TestGone::test_drop"),
+            event("items", "test_a", "t.py::test_a"),
+            event("items", "TestPartly", "t.py::TestPartly::test_keep"),
+            event("items", "test_params", "t.py::test_params[1]", "t.py::test_params[2]"),
+            report("test_params", "t.py::test_params[1]", "setup"),
+            report("test_params", "t.py::test_params[1]", "teardown"),
+            report("test_a", "t.py::test_a", "call", "failed"),
+            {"type": "finish", "exitstatus": 1, "stopped": True},
+        ]
+        names = ["test_a", "TestPartly", "test_params", "TestGone"]
+        results = index.summarize(events, [{"path": "t.py", "names": names}], 1, "", "")
+        self.assertEqual(
+            [results[("t.py", name)] for name in names[1:]],
+            [index.UNREACHED, index.UNREACHED, ""],
+        )
+
+
 class FailedReport(unittest.TestCase):
     def test_short_messages_are_whole(self):
         failed = [(0, "a failed\nbecause"), (3, "d failed")]
