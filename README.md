@@ -236,9 +236,9 @@ pytest goes one level further, as `go test` does in `dagger/go`. Each selected
 top-level test — a module-level `test…` function, with all its parameters, or
 a `Test…` class, with all its tests — has its own check. Every test check of a
 project receives the same engine-filtered `tests` collection and calls the same
-helper, which runs one pytest command and returns a shared report. The engine
-deduplicates the identical container operations, so a project's selected
-tests cost one pytest run, however many checks they are:
+helper, which runs one pytest command and returns a shared report. The checks
+build the same command, and the engine runs it once for all of them, so a
+project's selected tests cost one pytest run, however many checks they are:
 
 - With nothing selected out at any level, pytest runs the project as it
   collects it, honouring its own `testpaths` and `python_files`.
@@ -249,11 +249,35 @@ tests cost one pytest run, however many checks they are:
 
 The command is built from the sorted selection, so every check builds the
 same bytes. The bundled plugin is loaded by name, so pytest-xdist workers
-(`-n` in `args`) load it too and apply the same selection where they collect. It runs with `--continue-on-collection-errors` and never raises;
-the bundled runner writes every report pytest makes as a JSON line, and an
-indexer reads that report once and writes one bounded result per check. Each
-check reads its own: failure messages keep the last 32 KiB of each diagnostic
-stream, and no result exceeds 96 KiB, however large the run.
+(`-n` in `args`) load it too and apply the same selection where they collect.
+It runs with `--continue-on-collection-errors`; the bundled runner writes every
+report pytest makes as a JSON line. A bundled script runs pytest and reads
+those lines in the same step, and the step fails when any check does, with one
+last line of output naming the failed checks and their messages. That line is
+at most 90 KiB: with very many failures the messages are cut, keeping their
+start and end, and if even the list of them does not fit, every check fails
+saying how many tests failed. After a crash or an out-of-memory kill, if no test
+had failed before it, every selected test fails, those that had passed
+included; otherwise those that had passed stay passed and the unfinished ones
+fail. An unfinished test's failure shows the exit status and the end of the
+output.
+
+The engine keeps a run that passed and never one that failed, so a project
+whose run passed is not run again, and a failed test runs again in the next
+session that asks for it. Within one session the checks of a project share the
+failed run, and a project whose environment does not build tries to build it
+once, not once per check: `pytest` asks the library's `environment-failure`
+first and runs its command through `attempt`, which both return a failure as a
+value kept for the session alone.
+
+A rerun runs pytest again over the project, but a check that passed before can
+be kept as it is. In a workspace with a content identity, such as a Git ref in
+CI, the engine keeps a passing check by its inputs, whichever other checks of
+its project failed, so that check reports its earlier pass whether or not its
+test passes in the new run. A host checkout has no such identity, and its
+checks read the new run. So in a Git-ref workspace, tests whose outcome depends
+on something outside the check's inputs can leave every check of a project
+passed over several runs although no run passed them all.
 
 A failed test fails its own check, with the output of every parameter or
 method that failed. A test file that fails to import, skips at module level
@@ -264,8 +288,8 @@ command: it belongs to none of them, and passing them would hide it. A
 selected test pytest never runs while its file passes fails, saying it did not
 run, rather than passing with nothing behind it — a test class with an
 `__init__` is the usual case. A test the project's own `-m`, `-k` or `addopts`
-deselects passes, and so does a test `-x` or `--maxfail` never reached after
-a reported failure. Otherwise passing tests pass.
+deselects passes. A test `-x` or `--maxfail` left any part of unrun fails,
+saying pytest stopped at an earlier failure. Otherwise passing tests pass.
 
 Logs and test spans belong to the check that started the shared command;
 the other checks share its result. A whole-project run also runs the
@@ -585,7 +609,8 @@ On a project:
 | `sync-flags`             | `--locked` when the project has a `uv.lock`.                       |
 | `uv-run`                 | The start of a `uv run` command for a tool in `env`.               |
 | `step`                   | Run a command, failing with its name, command, exit code and output. |
-| `attempt`                | Run a command whatever its exit code, its output redirected to files, for a tool whose report several checks share. |
+| `environment-failure`    | Why `env` with the same arguments does not build, or null, for a tool whose run several checks share. |
+| `attempt`                | Run a command and return its exit code and, when it fails, the end of its output, for the same. |
 | `absorbed`               | uv workspace members and path sources below this project that belong to it. |
 | `version-from-vcs`       | Whether the project's version comes from version control.          |
 | `sets-key`               | Whether a config file sets a key in a section.                     |

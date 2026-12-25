@@ -1013,45 +1013,98 @@ type PythonProject {
     what: String!,
     nesting: Boolean! = false,
   ): Container! {
-    let done = nestable(ctr, nesting).withExec(args, expect: ReturnType.ANY, daggerInDaggerNewSession: nesting)
-    let code = done.exitCode
-    if (code == 0) {
-      done
-    } else {
-      let tail = (done.stdout + "\n" + done.stderr)
-        .split("\n")
-        .reject { line => line.trimSpace == "" }
-        .takeLast(12)
-        .map { line => "    " + line }
-        .join("\n")
-      let detail = if (tail == "") { "" } else { ":\n" + tail }
-      raise what + " failed (" + args.join(" ") + ", exit code " + toString(code) + ")" + detail
+    # Synced first, so a failure from earlier in the chain is not reported as
+    # this step's.
+    let ready = nestable(ctr, nesting).sync
+    # The exec itself has to fail, not return its exit code as a value: the
+    # engine keeps a call that succeeded, and would replay the failure in later
+    # sessions.
+    ready.withExec(args, daggerInDaggerNewSession: nesting).sync rescue {
+      err: GraphQLError => {
+        let failed = JSON.decode(err.extensions) :: {{_type: String, exitCode: Int, stdout: String, stderr: String}}!
+        # The engine can fail after the command ran, or before it started, and
+        # reports that as an exec error with exit code 0 or -1. Neither is the
+        # command failing.
+        if (failed._type != "EXEC_ERROR" or (failed.exitCode ?? -1) <= 0) { raise err }
+        let tail = ((failed.stdout ?? "") + "\n" + (failed.stderr ?? ""))
+          .split("\n")
+          .reject { line => line.trimSpace == "" }
+          .takeLast(12)
+          .map { line => "    " + line }
+          .join("\n")
+        let detail = if (tail == "") { "" } else { ":\n" + tail }
+        raise what + " failed (" + args.join(" ") + ", exit code " + toString(failed.exitCode) + ")" + detail
+      }
     }
   }
 
   """
-  Run one step whatever its exit code, with its stdout and stderr redirected
-  to the named files, for a caller that reads a machine report and the exit
-  code rather than having the step raise.
+  Why the environment `env` would return with the same arguments does not
+  build, as the message `env` fails with; null when it builds.
 
-  A tool whose results are shared between several checks runs here: a raise
-  would fail every one of them with the same message, while the report can
-  say which of them actually failed.
+  For a tool whose run several checks share: asked first, a broken environment
+  runs once in a session, where `env` alone would run its failing command
+  again for every check, since a failed call is not shared.
+
+  Scoped to the session on purpose: the engine keeps what a function returns,
+  and without that scope a returned failure would be kept and shown again in
+  later sessions.
+  """
+  environmentFailure(
+    ws: Workspace!,
+    with: [String!]! = [],
+    mount: Directory = null,
+    mountPath: String! = "/opt/extra",
+  ): String @cache(policy: FunctionCachePolicy.PerSession) {
+    { env(ws, with: with, mount: mount, mountPath: mountPath).sync; null } rescue {
+      # A command no step wraps, such as the default base's apt-get. Anything
+      # else, such as a cancelled call, is raised.
+      err: GraphQLError => {
+        let failed = JSON.decode(err.extensions) :: {{_type: String, exitCode: Int}}!
+        if (failed._type != "EXEC_ERROR" or (failed.exitCode ?? -1) <= 0) { raise err }
+        err.message
+      }
+      # Only `step` raises a message of its own on the way to an environment.
+      # A transport or interpreter fault is another type, and is not kept.
+      err: BasicError => err.message
+    }
+  }
+
+  """
+  Run one step and say how it ended, instead of raising when it exits nonzero:
+  a failure comes back with its exit code and the end of its stdout and
+  stderr, and a success with exit code 0 and both empty, since a passing run's
+  output can be large.
+
+  For a tool whose run several checks share: a failed call is not shared, so a
+  raise would run the command again for each check, and would fail every one
+  of them with the same message.
+
+  Scoped to the session on purpose: the engine keeps what a function returns,
+  and without that scope a returned failure would be kept and shown again in
+  later sessions. The exec itself stays kept when it passes and runs again
+  after it failed.
   """
   attempt(
     ctr: Container!,
     args: [String!]!,
-    stdout: String!,
-    stderr: String!,
     nesting: Boolean! = false,
-  ): Container! {
-    nestable(ctr, nesting).withExec(
-      args,
-      expect: ReturnType.ANY,
-      redirectStdout: stdout,
-      redirectStderr: stderr,
-      daggerInDaggerNewSession: nesting,
-    )
+  ): Attempt! @cache(policy: FunctionCachePolicy.PerSession) {
+    let ready = nestable(ctr, nesting).sync
+    # Bound to a name: a block on its own line would be read as sync's argument.
+    let ended = {
+      ready.withExec(args, daggerInDaggerNewSession: nesting).sync
+      Attempt(exitCode: 0, stdout: "", stderr: "")
+    } rescue {
+      err: GraphQLError => {
+        let failed = JSON.decode(err.extensions) :: {{_type: String, exitCode: Int, stdout: String, stderr: String}}!
+        # See `step`: without a failing exit code the command did not fail, and
+        # 0 here would read as a pass.
+        if (failed._type != "EXEC_ERROR" or (failed.exitCode ?? -1) <= 0) { raise err }
+        Attempt(exitCode: failed.exitCode ?? -1, stdout: failed.stdout ?? "", stderr: failed.stderr ?? "")
+      }
+    }
+    ended
   }
 
   # A container ready to run a step that may talk to a nested Dagger engine.
@@ -1315,4 +1368,26 @@ type PythonMatch {
   The matched line, without its line ending.
   """
   line: String!
+}
+
+"""
+How a command `attempt` ran ended.
+"""
+type Attempt {
+  """
+  The command's exit code; 0 when it passed.
+  """
+  exitCode: Int!
+
+  """
+  The end of the command's stdout when it failed, at most its last 100 KiB;
+  empty when it passed.
+  """
+  stdout: String!
+
+  """
+  The end of the command's stderr when it failed, at most its last 100 KiB;
+  empty when it passed.
+  """
+  stderr: String!
 }
