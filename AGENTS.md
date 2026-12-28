@@ -10,10 +10,12 @@ One repository, one module per directory:
   or generators. There is no `.batch` namespace. pytest's leaves are
   top-level tests (project > test file > test); every test check of a project
   takes the engine-filtered `tests` collection as its `selection` and shares
-  one pytest command, whose report `pytest/helpers/pytest-report` indexes into
-  one result per check. Keep that command byte-identical for every check of a
-  project: build it only from the sorted selection, never from the check's
-  own name.
+  one pytest command, run by `pytest/helpers/pytest-report`, which exits
+  nonzero when any check fails and names the failed checks in its last line of
+  output. A failed run is shared within one session through the library's
+  `environmentFailure` and `attempt`. Keep that command byte-identical for
+  every check of a project: build it only from the sorted selection, never
+  from the check's own name.
 - `.dagger/modules/e2e` — one end-to-end suite covering every module.
 - `testdata/` — fixture projects shared by the suite. Several fail on purpose.
 

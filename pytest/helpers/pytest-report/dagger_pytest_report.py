@@ -100,6 +100,19 @@ def pytest_deselected(items):
             _write({"type": "deselected", "nodeid": item.nodeid, "path": path, "name": name})
 
 
+def pytest_collection_finish(session):
+    # What is left to run once everything is deselected, so that a test -x
+    # stops short of is not taken for passed. Under xdist only workers collect,
+    # so they write these.
+    if not _state:
+        return
+    tests = {}
+    for item in session.items:
+        tests.setdefault(_locate(item.nodeid), []).append(item.nodeid)
+    for (path, name), nodeids in tests.items():
+        _write({"type": "items", "path": path, "name": name, "nodeids": nodeids})
+
+
 def pytest_collectreport(report):
     # A file that fails to import, or skips itself at module level. xdist
     # forwards workers' collection reports to the controller.

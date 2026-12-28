@@ -45,18 +45,10 @@ type Pytest {
 
   """
   The bundled pytest runner that records every outcome as a JSON line, and the
-  indexer that reads that report into one result per test check.
+  indexer that runs it and reports the test checks that failed.
   """
   let reportHelpers: Directory! {
     currentModule.source.directory("helpers/pytest-report")
-  }
-
-  """
-  A pinned interpreter for the indexer, the same for every project whatever
-  its base, so its step is shared by every test check of a project.
-  """
-  let indexerBase: Container! {
-    container.from("python:3.14-slim@sha256:51dafde81dbdb6ebde285137a295cf18a47ca95234fe388a343719cb97305b3d").withoutEntrypoint
   }
 
   """
@@ -465,6 +457,11 @@ type PytestProject {
     tool.lib.at(path).env(ws, with: packages(ws), mount: tool.pytestOtel, mountPath: "/opt/dagger_pytest_otel")
   }
 
+  # Why `env` does not build, or null when it does; the same arguments.
+  let environmentFailure(ws: Workspace!): String {
+    tool.lib.at(path).environmentFailure(ws, with: packages(ws), mount: tool.pytestOtel, mountPath: "/opt/dagger_pytest_otel")
+  }
+
   let ignoreNested(ws: Workspace!): [String!]! {
     tool.lib.at(path).nestedProjects(ws).map { nested => "--ignore=" + nested }
   }
@@ -485,11 +482,15 @@ type PytestProject {
 
   """
   Run the tests a selected collection of this project's test files holds, in
-  one pytest command, and index its report into one result per test.
+  one pytest command, with one result per test.
 
   Every test check of the project calls this with the same engine-filtered
   collection, so the command below is the same bytes in each and runs once.
   Nothing here depends on which check is asking.
+
+  A passing run stays kept. A failed one is shared by the checks of one
+  session, through the library's session-scoped calls, and runs again in the
+  next.
   """
   let runTests(ws: Workspace!, files: PytestTestFiles!): PytestResults! {
     let discovered = files
@@ -510,39 +511,39 @@ type PytestProject {
     let whole = files.narrowed == false and narrowed == false
     let targets = if (whole) { empty } else { tool.sorted(selected.map { s => s.path }) }
     let selection = JSON.encode(selected.map { s => {{path: s.path, names: s.names}} })
-    let filter = if (narrowed) { ["--selection", "/dagger-pytest/selection.json"] } else { empty }
+    let filter = if (narrowed) { ["--filter"] } else { empty }
+    # Asked first: a broken environment then runs once, not once per check.
+    let broken = environmentFailure(ws)
+    if (broken != null) { raise broken ?? "" }
     let project = tool.lib.at(path)
-    let executed = project.attempt(
+    let ran = project.attempt(
       env(ws)
-        .withDirectory("/opt/dagger-pytest-report", tool.reportHelpers, include: ["dagger_pytest_report.py"])
+        .withDirectory(
+          "/opt/dagger-pytest-report",
+          tool.reportHelpers,
+          include: ["dagger_pytest_index.py", "dagger_pytest_report.py"],
+        )
         .withNewFile("/dagger-pytest/selection.json", selection)
         # Created ahead, writable by any user, so a base that runs as another
         # user can write it and a run that never starts still leaves one.
         .withNewFile("/dagger-pytest/report.jsonl", "", permissions: 438),
       project.uvRun(packages(ws))
-        + ["python", "/opt/dagger-pytest-report/dagger_pytest_report.py", "--report", "/dagger-pytest/report.jsonl"]
+        + ["python", "-I", "/opt/dagger-pytest-report/dagger_pytest_index.py", "--report", "/dagger-pytest/report.jsonl"]
+        + ["--selection", "/dagger-pytest/selection.json"]
         + filter
         # A file that fails to import fails its own tests, not every other
         # file's: pytest stops at a collection error otherwise.
         + ["--", "--continue-on-collection-errors"]
         + tool.args + ignoreNested(ws) + targets,
-      "/dagger-pytest/stdout.log",
-      "/dagger-pytest/stderr.log",
       nesting: tool.nesting,
+    ).{{exitCode, stdout, stderr}}
+    PytestResults(
+      exitCode: ran.exitCode,
+      stdout: ran.stdout,
+      stderr: ran.stderr,
+      selections: selected,
+      project: path,
     )
-    let indexed = tool.indexerBase
-      .withDirectory("/opt/dagger-pytest-report", tool.reportHelpers, include: ["dagger_pytest_index.py"])
-      .withDirectory("/in", executed.directory("/dagger-pytest"))
-      .withExec([
-        "python", "-I", "/opt/dagger-pytest-report/dagger_pytest_index.py",
-        "--report", "/in/report.jsonl",
-        "--stdout", "/in/stdout.log",
-        "--stderr", "/in/stderr.log",
-        "--selection", "/in/selection.json",
-        "--exit-code", `${executed.exitCode}`,
-        "--output", "/out",
-      ])
-    PytestResults(results: indexed.directory("/out"), selections: selected, project: path)
   }
 }
 
@@ -590,7 +591,10 @@ type PytestTestFiles @collection {
   """
   test(ws: Workspace!): Void {
     if (files.length > 0) {
-      project.runTests(ws, self).assertAllPassed
+      # Bound first: selecting from the call would add "evaluating receiver: "
+      # to an error it raises.
+      let results = project.runTests(ws, self)
+      results.assertAllPassed
     }
     null
   }
@@ -672,13 +676,19 @@ type PytestTest {
   Run this test.
   """
   test(ws: Workspace!, selection: PytestTestFiles!): Void @check {
-    project.runTests(ws, selection).assertPassed(file, name)
+    # Bound first: selecting from the call would add "evaluating receiver: "
+    # to an error it raises.
+    let results = project.runTests(ws, selection)
+    results.assertPassed(file, name)
   }
 }
 
-# The shared indexer keeps each result small, whatever the report's size.
+# The results of one shared run, read from its output. The indexer bounds the
+# report a failed run ends with.
 type PytestResults {
-  let results: Directory!
+  let exitCode: Int!
+  let stdout: String!
+  let stderr: String!
   let selections: [PytestSelection!]!
   let project: String!
 
@@ -686,28 +696,96 @@ type PytestResults {
     (if (project == ".") { "" } else { project + "/" }) + file + "::" + name
   }
 
-  let failure(file: String!, name: String!): String! {
+  # What the run's output says failed: the report in its last line, or one
+  # message for every check when it holds none, as when the run ended before it
+  # could write one. A report that names nothing is none, so a failed run is
+  # never read as a pass.
+  let report: {{
+    shared: String,
+    texts: [String!]!,
+    failed: [{{ranks: [Int!]!, text: [Int!]!}}!]!,
+  }}! {
+    let noTexts: [String!]! = []
+    let noEntries: [{{ranks: [Int!]!, text: [Int!]!}}!]! = []
+    # Typed: the records below must agree on the field's type.
+    let readable: String = null
+    let unreported: String = "shared pytest command failed (pytest exit " + toString(exitCode) + ")\n"
+      + lastLines(stdout) + lastLines(stderr)
+    if (exitCode == 0) {
+      {{shared: readable, texts: noTexts, failed: noEntries}}
+    } else {
+      {
+        let line = JSON.decode(stdout.split("\n").takeLast(1).join("")) :: {{
+          tests: Int!,
+          count: Int!,
+          overflow: Boolean!,
+          texts: [String!]!,
+          failed: [{{ranks: [Int!]!, text: [Int!]!}}!]!,
+        }}!
+        let total = selections.reduce(0) { sum, s => sum + s.names.length }
+        let listed = line.failed.reduce(0) { sum, entry => sum + entry.ranks.length }
+        let ranksValid = line.failed.all { entry => entry.ranks.all { rank => rank >= 0 and rank < total } }
+        let shared = if (line.tests != total or line.count < 1 or line.count > total) {
+          unreported
+        } else if (line.overflow) {
+          "too many failed tests to report: " + toString(line.count) + " of the "
+            + toString(total) + " selected tests failed (pytest exit " + toString(exitCode) + ")"
+        } else if (listed != line.count or ranksValid == false) {
+          unreported
+        } else {
+          null
+        }
+        {{shared: shared, texts: line.texts, failed: line.failed}}
+      } rescue {
+        err: Error => {{shared: unreported, texts: noTexts, failed: noEntries}}
+      }
+    }
+  }
+
+  let lastLines(output: String!): String! {
+    if (output == "") { "" } else { output.split("\n").takeLast(100).join("\n") + "\n" }
+  }
+
+  # One selected test's message from `read`, the `report`, or "" when it passed.
+  # Only this message is built: a run can fail a thousand tests.
+  let failure(
+    read: {{shared: String, texts: [String!]!, failed: [{{ranks: [Int!]!, text: [Int!]!}}!]!}}!,
+    file: String!,
+    name: String!,
+  ): String! {
     let selected = selections.filter { s => s.path == file }
     if (selected.length == 0) { raise "pytest test file is outside the test selection: " + label(file, name) }
     if (selected[0]!.names.contains(name) == false) { raise "pytest test is outside the selection: " + label(file, name) }
-    # Numeric ranks, in the byte order the indexer sorts in, keep file and
-    # test names out of paths.
-    let fileIndex = selections.filter { s => s.path < file }.length
-    let testIndex = selected[0]!.names.filter { test => test < name }.length
-    results.file(`${fileIndex}` + "/" + `${testIndex}`).contents
+    if (read.shared != null) {
+      read.shared ?? ""
+    } else {
+      # Numeric ranks, in the byte order the indexer sorts in, keep file and
+      # test names out of the report.
+      let before = selections.filter { s => s.path < file }.reduce(0) { sum, s => sum + s.names.length }
+      let rank = before + selected[0]!.names.filter { test => test < name }.length
+      let own = read.failed.filter { entry => entry.ranks.contains(rank) }
+      if (own.isEmpty) {
+        ""
+      } else {
+        let message = own[0]!.text.map { i => read.texts[i]! }.join("\n")
+        # A message cut to nothing still has to read as a failure.
+        if (message.trimSpace == "") { "failed; the full output is in the pytest run's log" } else { message }
+      }
+    }
   }
 
   let assertPassed(file: String!, name: String!): Void {
-    let text = failure(file, name)
+    let text = failure(report, file, name)
     if (text != "") { raise "pytest " + label(file, name) + ": " + text }
     null
   }
 
   let assertAllPassed: Void {
     let empty: [String!]! = []
+    let read = report
     let failures = selections.reduce(empty) { all, s =>
       all + s.names.map { name =>
-        let text = failure(s.path, name)
+        let text = failure(read, s.path, name)
         if (text == "") { "" } else { "- " + label(s.path, name) + ": " + text }
       }.filter { line => line != "" }
     }

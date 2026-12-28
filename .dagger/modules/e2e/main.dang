@@ -1650,7 +1650,15 @@ type E2e {
   The engine's own CLI, run over a fixture workspace whose dagger.toml is
   `config`, with this repository's library and `modules` mounted at /source.
   """
-  let cli(ws: Workspace!, fixture: Directory!, modules: [String!]!, config: String!, args: [String!]!): Container! {
+  let cli(
+    ws: Workspace!,
+    fixture: Directory!,
+    modules: [String!]!,
+    config: String!,
+    args: [String!]!,
+    # Tells otherwise identical sessions apart, so each is its own exec.
+    attempt: String! = "",
+  ): Container! {
     container
       .from("alpine:3.24.1")
       # The CLI's workspace is this container, and discovery searches it with
@@ -1672,12 +1680,13 @@ type E2e {
       .withNewFile("/work/.git/HEAD", "ref: refs/heads/main\n")
       .withNewFile("/work/dagger.toml", config)
       .withWorkdir("/work")
+      .withEnvVariable("ATTEMPT", attempt)
       .withExec(["/dev/.dagger/dagger", "--progress=report"] + args, expect: ANY, daggerInDaggerNewSession: true)
   }
 
   # The dagger.toml lines that install `module` from /source with `settings`.
-  let moduleConfig(module: String!, settings: String!): String! {
-    "[modules." + module + "]\nsource = \"/source/" + module + "\"\n\n[modules." + module + ".settings]\n" + settings + "\n"
+  let moduleConfig(module: String!, settings: String!, root: String! = "/source/"): String! {
+    "[modules." + module + "]\nsource = \"" + root + module + "\"\n\n[modules." + module + ".settings]\n" + settings + "\n"
   }
 
   """
@@ -1858,6 +1867,32 @@ type E2e {
   }
 
   """
+  A test -x stopped pytest short of fails rather than passing, which would be
+  kept as a pass it never had, also when the project's own -k deselects some of
+  it. One -k deselects whole still passes.
+  """
+  selectedStoppedEarlyCheck(ws: Workspace!): Void @check {
+    selectedCheck(
+      ws,
+      reportingFixture.withNewFile(
+        "r/tests/test_visible.py",
+        "def test_visible():\n    raise AssertionError(\"stops the run\")\n\n\ndef test_never_reached():\n    pass\n\n\n"
+          + "class TestPartly:\n    def test_drop(self):\n        pass\n\n    def test_keep(self):\n        pass\n\n\n"
+          + "class TestGone:\n    def test_drop(self):\n        pass\n",
+      ),
+      ["--pytest-project=r"],
+      passed: 2,
+      failed: 3,
+      messages: [
+        "test_never_reached: did not run: pytest stopped at an earlier failure",
+        "TestPartly: did not run: pytest stopped at an earlier failure",
+      ],
+      settings: "nesting = false\nargs = [\"-x\", \"-k\", \"not drop\"]\n",
+    )
+    null
+  }
+
+  """
   For ruff, as for mypy, ty and uv, a project is a check of its own: each
   selected project runs its own command and fails on its own, a project left
   out is not run, and no collection-level check runs them a second time.
@@ -1977,6 +2012,209 @@ type E2e {
       output.contains("MypyProject.typeCheck&mypy-project=b") or output.contains("check=type-check&mypy-project=b"),
       "missing mypy failure link for project b:\n" + output,
     )
+    null
+  }
+
+  """
+  Projects whose checks fail with the time their tool ran at: two failing
+  tests of one file, a `uv sync` that fails in the build of a project with two
+  tests, and a mypy plugin that fails to load. One more project passes. `nonce`
+  keeps the sources unlike those of any earlier run, so nothing of this run is
+  in the cache before it.
+  """
+  let rerunFixture(nonce: String!): Directory! {
+    let note = "# " + nonce + "\n"
+    directory
+      .withNewFile("failing/pyproject.toml", selectionPyproject("failing"))
+      .withNewFile(
+        "failing/tests/test_a.py",
+        note + "import time\n\nRAN = time.time_ns()\n\n\ndef test_fails():\n    raise AssertionError(\"FAILED-RAN-AT %d\" % RAN)\n\n\ndef test_fails_too():\n    raise AssertionError(\"FAILED-RAN-AT %d\" % RAN)\n\n\ndef test_passes():\n    pass\n",
+      )
+      .withNewFile("passing/pyproject.toml", selectionPyproject("passing"))
+      .withNewFile("passing/tests/test_untouched.py", note + "def test_ok():\n    pass\n")
+      .withNewFile(
+        "broken/pyproject.toml",
+        selectionPyproject("broken") + "\n[build-system]\nrequires = []\nbuild-backend = \"backend\"\nbackend-path = [\".\"]\n",
+      )
+      .withNewFile(
+        "broken/backend.py",
+        note + "import time\n\n\ndef build_editable(*args):\n    raise RuntimeError(\"SYNC-RAN-AT %d\" % time.time_ns())\n\n\nbuild_wheel = build_sdist = build_editable\n",
+      )
+      .withNewFile("broken/tests/test_b.py", note + "def test_one():\n    pass\n\n\ndef test_two():\n    pass\n")
+      .withNewFile("plugged/pyproject.toml", selectionPyproject("plugged") + "\n[tool.mypy]\nplugins = [\"plugin.py\"]\n")
+      .withNewFile("plugged/plugin.py", note + "import time\n\nraise RuntimeError(\"MYPY-RAN-AT %d\" % time.time_ns())\n")
+  }
+
+  # Scoped to the fixture's own projects: over a Git ref the modules are part of
+  # the workspace, and pytest would run the bundled plugin's suite too.
+  let rerunConfig(root: String!): String! {
+    let pytest = moduleConfig("pytest", "nesting = false\nscope = [\"failing\", \"passing\", \"broken\"]\n", root: root)
+    pytest + "\n" + moduleConfig("mypy", "scope = [\"plugged\"]\n", root: root)
+  }
+
+  # One check at a time: calls in flight together are joined whatever they are
+  # scoped to, and would hide a result that is not shared.
+  let rerunArgs: [String!]! = ["check", "--generated=false", "-j", "1"]
+
+  # The output of one more session of every check of the fixture, a CLI of
+  # its own, over a host checkout. It fails.
+  let rerunSession(ws: Workspace!, fixture: Directory!, attempt: String!): String! {
+    let result = cli(ws, fixture, ["pytest", "mypy"], rerunConfig("/source/"), rerunArgs, attempt: attempt)
+    let output = result.stdout + result.stderr
+    assert(result.exitCode != 0, "the failing checks passed:\n" + output)
+    output
+  }
+
+  # The outputs of two such sessions over the fixture as a Git ref, in files 1
+  # and 2. One exec runs both, so both name the server by the same address,
+  # which is part of what the engine knows the workspace by. Each CLI still
+  # opens a session of its own.
+  let gitRerunSessions(ws: Workspace!, fixture: Directory!): Directory! {
+    let server = container
+      .from("alpine:3.24.1")
+      .withExec(["apk", "add", "--no-cache", "git", "git-daemon"])
+      .withDirectory(
+        "/work",
+        ws.directory("/", include: ["dagger.lock", "pyproject/**", "pytest/**", "mypy/**"], exclude: lib.exclude),
+      )
+      .withDirectory("/work", fixture)
+      .withNewFile("/work/dagger.toml", rerunConfig("./"))
+      .withWorkdir("/work")
+      .withExec(["sh", "-c", "git init -q -b main && git add -A && git -c user.name=e2e -c user.email=e2e@example.com commit -qm fixture && git clone -q --bare . /srv/fixture.git"])
+      .withExposedPort(9418)
+      .asService(args: ["git", "daemon", "--reuseaddr", "--export-all", "--base-path=/srv", "/srv"])
+    # By address: the engine, which fetches the ref, does not see the alias.
+    let script = "mkdir /out && ip=$(getent hosts fixture | cut -d' ' -f1) && for i in 1 2; do /dev/.dagger/dagger --progress=report -W git://$ip/fixture.git#main " + rerunArgs.join(" ") + " > /out/$i 2>&1; test $? -ne 0 || { cat /out/$i; exit 1; }; done"
+    container
+      .from("alpine:3.24.1")
+      .withServiceBinding("fixture", server)
+      .withEnvVariable("NO_COLOR", "1")
+      .withExec(["sh", "-c", script], daggerInDaggerNewSession: true)
+      .directory("/out")
+  }
+
+  # The distinct times that `kind` ran at, as a session's output shows them.
+  let ranAt(output: String!, kind: String!): [String!]! {
+    output.matchAll((kind + "-RAN-AT ([0-9]+)") :: Regexp!).map { m => m.captures[0] ?? "" }.uniq
+  }
+
+  # What two sessions over the rerun fixture must show: each failure from a run
+  # of its own, one a session, and the passing project run in the first only.
+  # Each session has five failed checks and `passed` passing ones, so a kept
+  # pass that turned into a failure shows.
+  let assertRerun(first: String!, second: String!, passed: Int!): Void {
+    let problems = ["FAILED", "SYNC", "MYPY"].map { kind =>
+      let before = ranAt(first, kind)
+      let after = ranAt(second, kind)
+      if (before.length != 1 or after.length != 1) {
+        kind + ": want one run in each session, got [" + before.join(", ") + "] and [" + after.join(", ") + "]"
+      } else if (before == after) {
+        kind + " did not run again: the second session shows the first one's failure, of " + before.join("")
+      } else {
+        ""
+      }
+    }.filter { problem => problem != "" }
+    let sessions = "\n\n-- first session:\n" + first + "\n-- second session:\n" + second
+    assert(problems.isEmpty, problems.join("\n") + sessions)
+    assert(checkSummaryMatches(first, passed, 5), "wrong check totals in the first session" + sessions)
+    assert(checkSummaryMatches(second, passed, 5), "wrong check totals in the second session" + sessions)
+    # The CLI sums up the tests pytest reported in the session, so a project
+    # whose run the engine kept is not listed.
+    let ran = "tests/test_untouched.py  1 passed"
+    assert(first.contains(ran), "the passing project did not run in the first session" + sessions)
+    assert(second.contains(ran) == false, "the passing project ran again" + sessions)
+    null
+  }
+
+  """
+  A failed check runs again in the next session that asks for it, rather than
+  showing the failure the engine kept, and a passing project is not run again.
+  Within a session every check of a project reads one run of its tool, also
+  when that run failed.
+  """
+  rerunFailedCheck(ws: Workspace!): Void @check {
+    let fixture = rerunFixture(Random.string)
+    let first = rerunSession(ws, fixture, "1")
+    let second = rerunSession(ws, fixture, "2")
+    # The passing tests, and mypy's three projects out of its scope.
+    assertRerun(first, second, 5)
+  }
+
+  """
+  The same over a Git ref, as CI names a workspace. The engine knows such a
+  workspace by its content and keeps a check's result from one session to the
+  next, which it never does for a host checkout.
+  """
+  rerunGitRefCheck(ws: Workspace!): Void @check {
+    let sessions = gitRerunSessions(ws, rerunFixture(Random.string))
+    # As over a host checkout, and the plugin's project, out of mypy's scope.
+    assertRerun(sessions.file("1").contents, sessions.file("2").contents, 6)
+  }
+
+  """
+  The pytest report script's own tests, for what no session of checks reaches
+  cheaply, on the default Python and on an old one a custom base may bring.
+  """
+  pytestReportHelperCheck(ws: Workspace!): Void @check {
+    ["python:3.8-slim", "python:3.14-slim"].map { image =>
+      container
+        .from(image)
+        .withDirectory("/helpers", ws.directory("/pytest/helpers/pytest-report"))
+        .withWorkdir("/helpers")
+        .withExec(["python", "-m", "unittest", "-v", "test_dagger_pytest_index"])
+        .sync
+    }
+    null
+  }
+
+  """
+  A run that ends abruptly, or reports more than fits in a failed exec's
+  output, still fails each of its checks, saying why: a segfault ends pytest
+  part way, a killed reporter leaves no report at all, and long failures are
+  cut to fit, each check keeping its own.
+  """
+  pytestAbruptEndCheck(ws: Workspace!): Void @check {
+    let loud = ["alpha", "beta", "gamma", "delta"]
+    let fixture = directory
+      .withNewFile("crashed/pyproject.toml", selectionPyproject("crashed"))
+      .withNewFile(
+        "crashed/tests/test_a.py",
+        "import ctypes\n\n\ndef test_before():\n    pass\n\n\ndef test_crashes():\n    ctypes.string_at(0)\n\n\ndef test_never_ran():\n    pass\n",
+      )
+      .withNewFile("killed/pyproject.toml", selectionPyproject("killed"))
+      .withNewFile(
+        "killed/tests/test_a.py",
+        "import os\nimport signal\n\n\ndef test_kills_the_reporter():\n    os.kill(os.getppid(), signal.SIGKILL)\n\n\ndef test_beside_it():\n    pass\n",
+      )
+      .withNewFile("loud/pyproject.toml", selectionPyproject("loud"))
+      .withNewFile(
+        "loud/tests/test_a.py",
+        loud.map { name =>
+          # In capitals only in the error itself, not in the source a
+          # traceback quotes.
+          "def test_" + name + "():\n    raise AssertionError(\"x\" * 100000 + \" " + name + "\".upper())\n"
+        }.join("\n\n"),
+      )
+    let output = selectedCheck(
+      ws,
+      fixture,
+      [],
+      passed: 0,
+      failed: 9,
+      settings: "nesting = false\ntracing = false\n",
+    )
+    # The checks' own messages: the CLI prints the run's log, after a bar, too.
+    let messages = output.split("\n").filter { line => line.contains("┃") == false }.join("\n")
+    let expected = [
+      "crashed/tests/test_a.py::test_never_ran: shared pytest command failed (pytest exit 139)",
+      "Fatal Python error: Segmentation fault",
+      "killed/tests/test_a.py::test_beside_it: shared pytest command failed (pytest exit ",
+      "[...]",
+    ] + loud.map { name => "loud/tests/test_a.py::test_" + name + ": test_" + name + " failed" }
+      + ["x ALPHA", "x BETA", "x GAMMA", "x DELTA"]
+    expected.map { message =>
+      assert(messages.contains(message), "missing " + message + ":\n" + output)
+    }
     null
   }
 
