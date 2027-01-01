@@ -720,7 +720,7 @@ to PyPI as `dagger-pytest-otel`. Its own module runs its tests and builds and
 checks its wheel and sdist:
 
 ```sh
-dagger check --dagger-pytest-otel
+dagger check --module dagger-pytest-otel
 ```
 
 To release it:
@@ -752,7 +752,7 @@ tags with a tag ruleset so only trusted people can push a release.
 To publish without the workflow, pass a PyPI API token yourself:
 
 ```sh
-dagger api call dagger-pytest-otel publish --token env:PYPI_TOKEN
+dagger api call dagger-pytest-otel publish --token env://PYPI_TOKEN
 ```
 
 To rehearse on TestPyPI, add `--url https://test.pypi.org/legacy/` and pass a
